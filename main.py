@@ -6,7 +6,9 @@ import base64
 import json
 import asyncio
 import time
+import threading
 import requests
+from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File
 from fastapi.responses import HTMLResponse
 from collections import deque
@@ -19,7 +21,9 @@ LINE_TOKEN     = os.environ.get("LINE_TOKEN", "")
 MINIMAX_KEY    = os.environ.get("MINIMAX_KEY", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 ANTHROPIC_MODEL   = os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-6"
-ANTHROPIC_TIMEOUT    = 18.0   # 秒；留時間給 MiniMax 備援
+ANTHROPIC_TIMEOUT    = 18.0   # 秒；單次請求上限，留時間給 MiniMax 備援
+ANTHROPIC_TOTAL_BUDGET = 20.0 # 秒；Claude 含一次重試的總時間上限
+ANTHROPIC_RETRY_DELAY  = 0.5  # 秒；暫時性錯誤重試前等待
 ANTHROPIC_MAX_TOKENS = 4096   # 含思考空間
 ADMIN_USER_IDS = [i.strip() for i in os.environ.get("ADMIN_USER_ID", "").split(",") if i.strip()]
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -45,8 +49,14 @@ _takeover_users:   dict[str, dict]      = {}   # 被接管過的用戶（需手�
 _user_profiles:    dict[str, str]       = {}   # {user_id: display_name} 快取
 
 # ── Config ───────────────────────────────────────────────────────
+LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"   # 隨部署一起的備援
+CONFIG_RETRY_INTERVAL = 60   # 秒；用本機備援時，收到訊息最快多久重試一次 GitHub
+
 _config: dict = {"restaurant_info": "", "keyword_replies": []}
 _config_sha: str = ""
+_config_source: str = "none"   # github / github-public / local / admin / none
+_config_last_remote_try: float = 0.0
+_config_retry_lock = threading.Lock()
 
 def _gh_headers() -> dict:
     return {
@@ -54,30 +64,105 @@ def _gh_headers() -> dict:
         "Accept": "application/vnd.github.v3+json",
     }
 
-def load_config():
-    global _config, _config_sha
-    if not GITHUB_TOKEN:
-        print("[config] 未設定 GITHUB_TOKEN，跳過 GitHub 載入")
+def _valid_config(data) -> bool:
+    return isinstance(data, dict) and isinstance(data.get("restaurant_info", ""), str)
+
+def _fetch_remote_config() -> tuple[dict, str, str] | None:
+    """從 GitHub 讀 config.json，回傳 (config, sha, source)；失敗回 None，不寫入任何東西。"""
+    attempts = []
+    if GITHUB_TOKEN:
+        attempts.append(("github", _gh_headers()))
+    # repo 是公開的：沒有 token 或 token 失效時，改用不帶 Authorization 的請求
+    attempts.append(("github-public", {"Accept": "application/vnd.github.v3+json"}))
+    for source, headers in attempts:
+        try:
+            r = requests.get(
+                f"https://api.github.com/repos/{GITHUB_REPO}/contents/config.json",
+                headers=headers, timeout=10,
+            )
+            if r.status_code != 200:
+                print(f"[config] GitHub 讀取失敗 source={source} status={r.status_code}")
+                continue
+            data = r.json()
+            cfg = json.loads(base64.b64decode(data["content"]).decode())
+            if not _valid_config(cfg):
+                print(f"[config] GitHub 內容格式不正確 source={source}")
+                continue
+            return cfg, data["sha"], source
+        except Exception as e:
+            print(f"[config] GitHub 讀取失敗 source={source} error={type(e).__name__}")
+    return None
+
+def _load_local_config() -> dict | None:
+    try:
+        cfg = json.loads(LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+        if _valid_config(cfg):
+            return cfg
+        print("[config] 本機 config.json 格式不正確")
+    except Exception as e:
+        print(f"[config] 本機 config.json 讀取失敗 error={type(e).__name__}")
+    return None
+
+def _log_config_state(prefix: str = "[config]"):
+    print(f"{prefix} source={_config_source} restaurant_info_chars={len(_config.get('restaurant_info') or '')} "
+          f"keyword_rules={len(_config.get('keyword_replies') or [])}")
+
+def load_config() -> bool:
+    """GitHub 優先；失敗時保留已載入／後台編輯的設定，若還沒有任何客服資料才用本機 config.json。
+    回傳是否成功從 GitHub 載入。"""
+    global _config, _config_sha, _config_source, _config_last_remote_try
+    _config_last_remote_try = time.time()
+    remote = _fetch_remote_config()
+    if remote:
+        _config, _config_sha, _config_source = remote
+        _log_config_state("[config] GitHub 載入成功")
+        return True
+    if (_config.get("restaurant_info") or "").strip():
+        _log_config_state("[config] GitHub 載入失敗，保留現有設定")
+        return False
+    local = _load_local_config()
+    if local is not None:
+        _config, _config_source = local, "local"
+        _log_config_state("[config] GitHub 載入失敗，改用本機 config.json")
+    else:
+        _log_config_state("[config] 警告：沒有任何客服設定")
+    return False
+
+def maybe_retry_remote_config():
+    """啟動時遠端失敗而用本機備援時，收到訊息後有間隔地重試 GitHub。"""
+    if _config_source not in ("local", "none"):
         return
+    if time.time() - _config_last_remote_try < CONFIG_RETRY_INTERVAL:
+        return
+    if not _config_retry_lock.acquire(blocking=False):
+        return
+    try:
+        if _config_source in ("local", "none") and time.time() - _config_last_remote_try >= CONFIG_RETRY_INTERVAL:
+            load_config()
+    finally:
+        _config_retry_lock.release()
+
+def _fetch_remote_sha() -> str:
     try:
         r = requests.get(
             f"https://api.github.com/repos/{GITHUB_REPO}/contents/config.json",
             headers=_gh_headers(), timeout=10,
         )
         if r.status_code == 200:
-            data = r.json()
-            _config_sha = data["sha"]
-            _config = json.loads(base64.b64decode(data["content"]).decode())
-            print(f"[config] 載入成功，{len(_config.get('keyword_replies', []))} 個關鍵字規則")
-        elif r.status_code == 404:
-            _push_config("init: create config.json")
-        else:
-            print(f"[config] 載入失敗：{r.status_code}")
+            return r.json().get("sha", "")
+        print(f"[config] 取得 sha 失敗 status={r.status_code}")
     except Exception as e:
-        print(f"[config] 載入失敗：{e}")
+        print(f"[config] 取得 sha 失敗 error={type(e).__name__}")
+    return ""
 
 def _push_config(message: str) -> bool:
     global _config_sha
+    if not GITHUB_TOKEN:
+        print("[config] 未設定 GITHUB_TOKEN，設定只存在記憶體，未推送")
+        return False
+    if not _config_sha:
+        # 啟動時用了本機備援，還沒有遠端 sha；更新既有檔案必須帶 sha
+        _config_sha = _fetch_remote_sha()
     try:
         content = base64.b64encode(
             json.dumps(_config, ensure_ascii=False, indent=2).encode()
@@ -97,9 +182,9 @@ def _push_config(message: str) -> bool:
             _config_sha = r.json()["content"]["sha"]
             print("[config] 已推送到 GitHub")
             return True
-        print(f"[config] 推送失敗：{r.status_code} {r.text[:200]}")
+        print(f"[config] 推送失敗 status={r.status_code}")
     except Exception as e:
-        print(f"[config] 推送失敗：{e}")
+        print(f"[config] 推送失敗 error={type(e).__name__}")
     return False
 
 def upload_image_to_github(filename: str, content: bytes) -> str:
@@ -134,6 +219,7 @@ def upload_image_to_github(filename: str, content: bytes) -> str:
 @app.on_event("startup")
 async def on_startup():
     load_config()
+    _log_config_state("[startup] 客服設定")
     if ANTHROPIC_API_KEY:
         print(f"[llm] provider=anthropic model={ANTHROPIC_MODEL} fallback=minimax")
     else:
@@ -257,8 +343,19 @@ def strip_markdown(text: str) -> str:
     text = re.sub(r'^\s*[*\-]\s+', '', text, flags=re.MULTILINE) # * - 列表
     return text.strip()
 
+# ── 客服設定（兩個模型共用） ─────────────────────────────────────
+FALLBACK_REPLY = "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
+
+def get_system_prompt() -> str:
+    """每次呼叫都讀最新的 _config（後台編輯／重新載入後立即生效）。"""
+    return _config.get("restaurant_info") or ""
+
 # ── MiniMax ───────────────────────────────────────────────────────
+MINIMAX_ERROR_HINTS = {1002: "rate_limited", 1004: "auth_failed", 1008: "insufficient_balance",
+                       2013: "invalid_params", 2049: "invalid_api_key"}
+
 def ask_minimax(user_message: str) -> str:
+    r = None
     try:
         r = requests.post(
             "https://api.minimax.io/v1/chat/completions",
@@ -266,7 +363,7 @@ def ask_minimax(user_message: str) -> str:
             json={
                 "model": "MiniMax-M2.7",
                 "messages": [
-                    {"role": "system", "content": _config.get("restaurant_info", "")},
+                    {"role": "system", "content": get_system_prompt()},
                     {"role": "user", "content": user_message},
                 ],
             },
@@ -279,10 +376,12 @@ def ask_minimax(user_message: str) -> str:
             return strip_markdown(content)
         if data.get("reply"):
             return strip_markdown(data["reply"].strip())
-        print("[minimax] error:", data)
+        base = data.get("base_resp") if isinstance(data.get("base_resp"), dict) else {}
+        code = base.get("status_code")
+        print(f"[minimax] error http={r.status_code} base_resp={code} hint={MINIMAX_ERROR_HINTS.get(code, '-')}")
     except Exception as e:
-        print("[minimax] exception:", e)
-    return "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
+        print(f"[minimax] exception type={type(e).__name__} http={getattr(r, 'status_code', None)}")
+    return FALLBACK_REPLY
 
 # ── Anthropic Claude ──────────────────────────────────────────────
 _anthropic_client = None
@@ -294,18 +393,55 @@ def _get_anthropic_client():
         _anthropic_client = anthropic.Anthropic(
             api_key=ANTHROPIC_API_KEY,
             timeout=ANTHROPIC_TIMEOUT,
-            max_retries=0,
+            max_retries=0,   # 重試由 ask_claude 控制，才能限制總等待時間
         )
     return _anthropic_client
 
-def ask_claude(user_message: str) -> str:
-    """呼叫 Claude；任何失敗都 raise，由 ask_llm 改走 MiniMax。"""
-    response = _get_anthropic_client().messages.create(
-        model=ANTHROPIC_MODEL,
-        max_tokens=ANTHROPIC_MAX_TOKENS,
-        system=_config.get("restaurant_info", ""),
-        messages=[{"role": "user", "content": user_message}],
-    )
+def _anthropic_error_info(e: Exception) -> str:
+    """只取安全的錯誤分類，不記錄訊息內容或回應全文。"""
+    status = getattr(e, "status_code", None)
+    body = getattr(e, "body", None)
+    err = body.get("error") if isinstance(body, dict) else None
+    err_type = err.get("type") if isinstance(err, dict) else None
+    msg = (err.get("message") or "") if isinstance(err, dict) else ""
+    info = f"type={type(e).__name__} status={status} error_type={err_type}"
+    if "credit balance" in msg.lower():
+        info += " category=credit_balance_too_low"
+    return info
+
+def _is_transient_anthropic_error(e: Exception) -> bool:
+    import anthropic
+    if isinstance(e, anthropic.APITimeoutError):
+        return False   # 已等滿一次逾時，直接退回 MiniMax
+    if isinstance(e, anthropic.APIConnectionError):
+        return True
+    status = getattr(e, "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+def ask_claude(user_message: str, system_prompt: str) -> str:
+    """呼叫 Claude；任何失敗都 raise，由 ask_llm 改走 MiniMax。
+    暫時性錯誤（連線、429、5xx）在總時間 ANTHROPIC_TOTAL_BUDGET 內快速重試一次。"""
+    deadline = time.monotonic() + ANTHROPIC_TOTAL_BUDGET
+    attempt = 0
+    while True:
+        attempt += 1
+        timeout = min(ANTHROPIC_TIMEOUT, max(deadline - time.monotonic(), 1.0))
+        try:
+            response = _get_anthropic_client().messages.create(
+                model=ANTHROPIC_MODEL,
+                max_tokens=ANTHROPIC_MAX_TOKENS,
+                system=system_prompt,
+                messages=[{"role": "user", "content": user_message}],
+                timeout=timeout,
+            )
+            break
+        except Exception as e:
+            remaining = deadline - time.monotonic()
+            if attempt == 1 and _is_transient_anthropic_error(e) and remaining > ANTHROPIC_RETRY_DELAY + 3:
+                print(f"[anthropic] transient error {_anthropic_error_info(e)} → retry once")
+                time.sleep(ANTHROPIC_RETRY_DELAY)
+                continue
+            raise
     # 只取 text blocks，thinking 不回給客人
     text = "".join(b.text for b in response.content if b.type == "text")
     text = strip_markdown(text)
@@ -314,14 +450,19 @@ def ask_claude(user_message: str) -> str:
     return text
 
 def ask_llm(user_message: str) -> str:
+    system_prompt = get_system_prompt()
+    if not system_prompt.strip():
+        # 沒有客服資料時不讓模型以一般助理身分回答
+        print(f"[llm] 沒有客服設定 source={_config_source}，回覆預設訊息")
+        return FALLBACK_REPLY
+    print(f"[llm] config source={_config_source} restaurant_info_chars={len(system_prompt)}")
     if ANTHROPIC_API_KEY:
         try:
-            reply = ask_claude(user_message)
+            reply = ask_claude(user_message, system_prompt)
             print(f"[anthropic] reply ok model={ANTHROPIC_MODEL}")
             return reply
         except Exception as e:
-            status = getattr(e, "status_code", None)
-            print(f"[anthropic] failed type={type(e).__name__} status={status} → fallback minimax")
+            print(f"[anthropic] failed {_anthropic_error_info(e)} → fallback minimax")
     return ask_minimax(user_message)
 
 # ── Buffer ────────────────────────────────────────────────────────
@@ -341,6 +482,7 @@ async def process_buffered(user_id: str):
         return
 
     combined = "\n".join(messages)
+    await asyncio.to_thread(maybe_retry_remote_config)
 
     # 文字：關鍵字優先，否則走 AI
     text_rule = find_text_rule(combined)
@@ -432,8 +574,9 @@ def api_get_config(request: Request):
 @app.post("/admin/config")
 async def api_update_config(request: Request):
     require_auth(request)
-    global _config
+    global _config, _config_source
     _config = await request.json()
+    _config_source = "admin"
     ok = _push_config("update config via admin panel")
     return {"ok": ok}
 
@@ -449,8 +592,8 @@ async def api_upload(request: Request, file: UploadFile = File(...)):
 @app.post("/admin/reload")
 def api_reload(request: Request):
     require_auth(request)
-    load_config()
-    return {"ok": True}
+    ok = load_config()
+    return {"ok": ok, "source": _config_source}
 
 @app.post("/admin/test-notify")
 def api_test_notify(request: Request):
@@ -520,7 +663,7 @@ def api_list_versions(request: Request):
 @app.post("/admin/versions/{commit_sha}/restore")
 def api_restore_version(commit_sha: str, request: Request):
     require_auth(request)
-    global _config
+    global _config, _config_source
     try:
         r = requests.get(
             f"https://api.github.com/repos/{GITHUB_REPO}/contents/config.json",
@@ -530,6 +673,7 @@ def api_restore_version(commit_sha: str, request: Request):
         )
         if r.status_code == 200:
             _config = json.loads(base64.b64decode(r.json()["content"]).decode())
+            _config_source = "admin"
             ok = _push_config(f"restore: revert to {commit_sha[:7]}")
             return {"ok": ok, "config": _config}
     except Exception as e:
