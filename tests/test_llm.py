@@ -24,7 +24,7 @@ LOCAL_CONFIG = REPO / "config.json"
 
 # ── 匯入 main 前先清掉真實憑證，避免任何真實呼叫 ────────────────────
 for _k in list(os.environ):
-    if _k.startswith("ANTHROPIC_") or _k in ("MINIMAX_KEY", "GITHUB_TOKEN", "LINE_TOKEN", "LINE_SECRET",
+    if _k.startswith("ANTHROPIC_") or _k in ("MINIMAX_KEY", "GITHUB_TOKEN", "LINE_TOKEN", "LINE_SECRET", "LINE_CHANNEL_ID",
                                              "ADMIN_PASSWORD", "ADMIN_USER_ID",
                                              "HUMAN_STATE_PATH", "RAILWAY_VOLUME_MOUNT_PATH"):
         del os.environ[_k]
@@ -157,12 +157,13 @@ class LLMTestBase(unittest.TestCase):
         self.net = FakeNet()
         self._saved = {n: getattr(main, n) for n in (
             "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_TIMEOUT", "ANTHROPIC_TOTAL_BUDGET",
-            "ANTHROPIC_RETRY_DELAY", "BUFFER_SECONDS", "ADMIN_PASSWORD", "reply_messages")}
+            "ANTHROPIC_RETRY_DELAY", "BUFFER_SECONDS", "ADMIN_PASSWORD", "reply_messages", "LINE_CHANNEL_ID")}
         self._saved_requests = (main.requests.get, main.requests.post, main.requests.put)
         main.requests.get, main.requests.post, main.requests.put = self.net.get, self.net.post, self.net.put
         main.GITHUB_TOKEN = "test-fake-gh-token"
         main.ANTHROPIC_API_KEY = "test-fake-anthropic-key"
         main.ANTHROPIC_RETRY_DELAY = 0
+        main.LINE_CHANNEL_ID = ""   # 既有測試走 LINE_TOKEN 模式，不打 token 端點
         main._config = {"restaurant_info": "", "keyword_replies": []}
         main._config_sha = ""
         main._config_source = "none"

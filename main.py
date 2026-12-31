@@ -21,6 +21,9 @@ app = FastAPI()
 # ── 環境設定 ────────────────────────────────────────────────────
 LINE_SECRET    = os.environ.get("LINE_SECRET", "")
 LINE_TOKEN     = os.environ.get("LINE_TOKEN", "")
+LINE_CHANNEL_ID = os.environ.get("LINE_CHANNEL_ID", "").strip()   # 有設定就用 ID + secret 自動取得 token
+LINE_TOKEN_URL  = "https://api.line.me/oauth2/v3/token"           # stateless channel access token
+LINE_TOKEN_REFRESH_MARGIN = 60   # 秒；到期前多久提前刷新
 MINIMAX_KEY    = os.environ.get("MINIMAX_KEY", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 ANTHROPIC_MODEL   = os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-6"
@@ -223,6 +226,12 @@ async def on_startup():
     load_config()
     _log_config_state("[startup] 客服設定")
     init_human_state()
+    if LINE_CHANNEL_ID:
+        print("[line-auth] mode=channel-id 使用 LINE_CHANNEL_ID + LINE_SECRET 自動取得 stateless channel access token")
+        if not LINE_SECRET:
+            print("[line-auth] 警告：未設定 LINE_SECRET，無法取得 token")
+    else:
+        print("[line-auth] mode=static-token 使用 LINE_TOKEN")
     if ANTHROPIC_API_KEY:
         print(f"[llm] provider=anthropic model={ANTHROPIC_MODEL} fallback=minimax")
     else:
@@ -427,16 +436,87 @@ def verify_signature(body: bytes, signature: str) -> bool:
     mac = hmac.new(LINE_SECRET.encode(), body, hashlib.sha256).digest()
     return hmac.compare_digest(base64.b64encode(mac).decode(), signature)
 
+_line_token_lock = threading.Lock()
+_line_token: str = ""
+_line_token_expires_at: float = 0.0   # time.monotonic() 基準
+
+def _fetch_line_token() -> tuple[str, float] | None:
+    """向 LINE 取得 stateless channel access token。失敗回 None，只記錄狀態碼 / 例外類型。"""
+    if not LINE_SECRET:
+        print("[line-auth] 無法取得 token：未設定 LINE_SECRET")
+        return None
+    try:
+        r = requests.post(
+            LINE_TOKEN_URL,
+            data={"grant_type": "client_credentials", "client_id": LINE_CHANNEL_ID, "client_secret": LINE_SECRET},
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"[line-auth] 取得 token 失敗 error={type(e).__name__}")
+        return None
+    if r.status_code != 200:
+        print(f"[line-auth] 取得 token 失敗 status={r.status_code}")
+        return None
+    try:
+        data = r.json()
+        token = data["access_token"]
+        expires_in = float(data["expires_in"])
+        if not isinstance(token, str) or not token or expires_in <= 0:
+            raise ValueError("invalid token response")
+    except Exception as e:
+        print(f"[line-auth] token 回應格式不正確 error={type(e).__name__}")
+        return None
+    print(f"[line-auth] 已取得 channel access token expires_in={int(expires_in)}")
+    return token, expires_in
+
+def get_line_token(rejected: str | None = None) -> str:
+    """回傳 LINE channel access token；取不到回空字串。
+
+    未設定 LINE_CHANNEL_ID 時直接用 LINE_TOKEN。rejected 是剛被 LINE 回 401 的 token，
+    要求換新；若其他執行緒已經換過，直接回傳新的。
+    """
+    global _line_token, _line_token_expires_at
+    if not LINE_CHANNEL_ID:
+        return LINE_TOKEN
+    with _line_token_lock:
+        now = time.monotonic()
+        valid = bool(_line_token) and now < _line_token_expires_at
+        if rejected is None:
+            if valid and now < _line_token_expires_at - LINE_TOKEN_REFRESH_MARGIN:
+                return _line_token
+        elif valid and _line_token != rejected:
+            return _line_token
+        fetched = _fetch_line_token()
+        if fetched:
+            _line_token, expires_in = fetched
+            _line_token_expires_at = time.monotonic() + expires_in
+            return _line_token
+        if rejected is None and valid:
+            return _line_token   # 提前刷新失敗，舊 token 尚未過期，先繼續用
+        if rejected is not None and _line_token == rejected:
+            _line_token, _line_token_expires_at = "", 0.0
+        return ""
+
+def _line_request(method: str, url: str, headers: dict | None = None, **kwargs):
+    """呼叫 LINE API。channel 模式下遇到 401 會刷新 token 並重試一次；取不到 token 回 None。"""
+    send = requests.get if method == "GET" else requests.post
+    token = get_line_token()
+    if LINE_CHANNEL_ID and not token:
+        return None
+    resp = send(url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **kwargs)
+    if resp.status_code == 401 and LINE_CHANNEL_ID:
+        new_token = get_line_token(rejected=token)
+        if new_token and new_token != token:
+            print("[line-auth] LINE API 回 401，已換新 token 重試一次")
+            resp = send(url, headers={**(headers or {}), "Authorization": f"Bearer {new_token}"}, **kwargs)
+    return resp
+
 def fetch_display_name(user_id: str) -> str:
     if user_id in _user_profiles:
         return _user_profiles[user_id]
     try:
-        r = requests.get(
-            f"https://api.line.me/v2/bot/profile/{user_id}",
-            headers={"Authorization": f"Bearer {LINE_TOKEN}"},
-            timeout=5,
-        )
-        if r.status_code == 200:
+        r = _line_request("GET", f"https://api.line.me/v2/bot/profile/{user_id}", timeout=5)
+        if r is not None and r.status_code == 200:
             name = r.json().get("displayName", "")
             _user_profiles[user_id] = name
             return name
@@ -445,24 +525,30 @@ def fetch_display_name(user_id: str) -> str:
     return ""
 
 def reply_messages(reply_token: str, messages: list):
-    requests.post(
+    resp = _line_request(
+        "POST",
         "https://api.line.me/v2/bot/message/reply",
-        headers={"Authorization": f"Bearer {LINE_TOKEN}", "Content-Type": "application/json"},
+        headers={"Content-Type": "application/json"},
         json={"replyToken": reply_token, "messages": messages[:5]},
         timeout=10,
     )
+    if resp is None:
+        print("[reply ERROR] 沒有可用的 LINE access token，未送出回覆")
 
 def reply_text(reply_token: str, text: str):
     reply_messages(reply_token, [{"type": "text", "text": text}])
 
 def push_text(user_id: str, text: str):
-    resp = requests.post(
+    resp = _line_request(
+        "POST",
         "https://api.line.me/v2/bot/message/push",
-        headers={"Authorization": f"Bearer {LINE_TOKEN}", "Content-Type": "application/json"},
+        headers={"Content-Type": "application/json"},
         json={"to": user_id, "messages": [{"type": "text", "text": text}]},
         timeout=10,
     )
-    if not resp.ok:
+    if resp is None:
+        print(f"[push_text ERROR] user={user_id} 沒有可用的 LINE access token")
+    elif not resp.ok:
         print(f"[push_text ERROR] user={user_id} status={resp.status_code} body={resp.text}")
 
 # ── 關鍵字比對 ────────────────────────────────────────────────────
