@@ -357,7 +357,8 @@ class HistoryTests(hm.HumanTakeoverTests):
                          [("user", "4", True), ("user", "大概 30 人", True)])
         self.assertNotIn(UID, main._pending_messages)
         self.send(main.DONE_KEYWORD, token="done")
-        self.assertEqual(len(self.hist()), 4)   # /done 不記錄、不捏造助理回覆
+        # /done 不記錄指令本身、不捏造助理回覆，只多一筆真人處理完成標記（v1.8.0）
+        self.assertEqual([(r["role"], r["content"]) for r in self.hist()[4:]], [("staff_note", "")])
         calls = self.spy_llm()
         self.round("那下週六可以嗎")
         self.assertEqual(main.build_llm_messages(calls[0][1], calls[0][0]), [
