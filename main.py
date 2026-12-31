@@ -32,7 +32,6 @@ GITHUB_REPO    = "kuangame/line-bot"
 GITHUB_BRANCH  = "main"
 
 BUFFER_SECONDS    = 5
-HUMAN_TIMEOUT_HR  = 2
 DONE_KEYWORD      = "/done"
 RATE_LIMIT_COUNT  = 10
 RATE_LIMIT_WINDOW = 60
@@ -41,7 +40,7 @@ RATE_LIMIT_WINDOW = 60
 _pending_messages: dict[str, list[str]] = {}
 _pending_tokens:   dict[str, str]       = {}
 _pending_tasks:    dict[str, asyncio.Task] = {}
-_human_mode:       dict[str, float]     = {}
+_human_mode:       dict[str, float]     = {}   # {user_id: 接管開始時間}；不會自動過期，只能後台解除或顧客 /done
 _rate_timestamps:  dict[str, deque]     = {}
 _rate_warned:      set[str]             = set()
 _recent_users:     dict[str, dict]      = {}   # {user_id: {last_msg, timestamp}}
@@ -233,12 +232,8 @@ def require_auth(request: Request):
 
 # ── 人工模式 ──────────────────────────────────────────────────────
 def is_human_mode(user_id: str) -> bool:
-    if user_id not in _human_mode:
-        return False
-    if (time.time() - _human_mode[user_id]) / 3600 >= HUMAN_TIMEOUT_HR:
-        _human_mode.pop(user_id)
-        return False
-    return True
+    # 接管不會自動過期：只有後台「解除」或顧客傳送 /done 才會結束
+    return user_id in _human_mode
 
 def enable_human_mode(user_id: str):
     _human_mode[user_id] = time.time()
@@ -819,7 +814,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
       <span class="section-title">接管管理</span>
       <button class="btn-outline btn-sm" onclick="loadHumans()">重新整理</button>
     </div>
-    <p style="font-size:12px;color:#666;margin-bottom:16px">點「接管」後 AI 停止回覆，由你透過 LINE OA Manager 直接服務顧客。完成後點「解除接管」讓 AI 繼續。</p>
+    <p style="font-size:12px;color:#666;margin-bottom:16px">點「接管」後 AI 停止回覆，由你透過 LINE OA Manager 直接服務顧客。接管不會自動解除，直到點擊「解除」或顧客傳送 /done，AI 才會繼續回覆。</p>
     <div id="humanList"></div>
   </div>
 
