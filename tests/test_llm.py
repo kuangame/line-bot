@@ -12,7 +12,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -26,7 +28,9 @@ LOCAL_CONFIG = REPO / "config.json"
 for _k in list(os.environ):
     if _k.startswith("ANTHROPIC_") or _k in ("MINIMAX_KEY", "GITHUB_TOKEN", "LINE_TOKEN", "LINE_SECRET", "LINE_CHANNEL_ID",
                                              "ADMIN_PASSWORD", "ADMIN_USER_ID",
-                                             "HUMAN_STATE_PATH", "RAILWAY_VOLUME_MOUNT_PATH"):
+                                             "HUMAN_STATE_PATH", "RAILWAY_VOLUME_MOUNT_PATH",
+                                             "HISTORY_DIR", "HISTORY_CONTEXT_MESSAGES",
+                                             "CONFIG_PATH", "IMAGES_DIR", "PUBLIC_BASE_URL"):
         del os.environ[_k]
 os.environ["ANTHROPIC_API_KEY"] = "test-fake-anthropic-key"
 os.environ["MINIMAX_KEY"] = "test-fake-minimax-key"
@@ -62,6 +66,9 @@ class _AnthropicHandler(BaseHTTPRequestHandler):
                        {"type": "text", "text": "**您好**！我是象象～"}],
                 "empty": [{"type": "text", "text": "  "}],
             }.get(mode, [])
+            if mode.startswith("text:"):   # 自訂文字（前面一樣帶 thinking block）
+                content = [{"type": "thinking", "thinking": "", "signature": "sig"},
+                           {"type": "text", "text": mode[len("text:"):]}]
             out = {"id": "msg_1", "type": "message", "role": "assistant", "model": "test-model",
                    "content": content, "stop_reason": "end_turn", "stop_sequence": None,
                    "usage": {"input_tokens": 1, "output_tokens": 1}}
@@ -129,10 +136,9 @@ class FakeNet:
         raise AssertionError(f"unexpected POST {url}")
 
     def put(self, url, headers=None, json=None, **kw):
+        # 設定與圖片都不再推送 GitHub：任何 PUT 都記錄下來並直接失敗
         self.puts.append({"url": url, "json": json})
-        if "api.github.com" not in url:
-            raise AssertionError(f"unexpected PUT {url}")
-        return FakeResp(200, {"content": {"sha": "pushed-sha"}})
+        raise AssertionError(f"unexpected PUT {url}")
 
     def minimax_system(self):
         calls = [p for p in self.posts if "minimax" in p["url"]]
@@ -141,6 +147,18 @@ class FakeNet:
 
 REMOTE_CFG = {"restaurant_info": "你是象象（GitHub 版本）。營業時間 11:00~14:00", "keyword_replies": []}
 USER_MSG = "請問你們幾點營業？"
+
+
+REAL_SCHEDULE_SUMMARY = main.schedule_summary   # 有測試會重複呼叫 setUp，原函式另外保存
+
+
+def reset_history_state():
+    """對話記憶回到「只存在記憶體」的乾淨狀態，不受執行環境的 HISTORY_DIR / volume 影響。"""
+    main._history_dir = None
+    for d in (main._history_mem, main._history_unsaved, main._history_locks, main._user_process_locks,
+              main._summary_mem, main._summary_running, main._summary_rerun, main._summary_threads):
+        d.clear()
+    main._history_backed_up.clear()
 
 
 class LLMTestBase(unittest.TestCase):
@@ -157,19 +175,24 @@ class LLMTestBase(unittest.TestCase):
         self.net = FakeNet()
         self._saved = {n: getattr(main, n) for n in (
             "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_TIMEOUT", "ANTHROPIC_TOTAL_BUDGET",
-            "ANTHROPIC_RETRY_DELAY", "BUFFER_SECONDS", "ADMIN_PASSWORD", "reply_messages", "LINE_CHANNEL_ID")}
+            "ANTHROPIC_RETRY_DELAY", "BUFFER_SECONDS", "ADMIN_PASSWORD", "reply_messages", "LINE_CHANNEL_ID",
+            "_config_path", "_images_dir")}
         self._saved_requests = (main.requests.get, main.requests.post, main.requests.put)
         main.requests.get, main.requests.post, main.requests.put = self.net.get, self.net.post, self.net.put
         main.GITHUB_TOKEN = "test-fake-gh-token"
         main.ANTHROPIC_API_KEY = "test-fake-anthropic-key"
         main.ANTHROPIC_RETRY_DELAY = 0
         main.LINE_CHANNEL_ID = ""   # 既有測試走 LINE_TOKEN 模式，不打 token 端點
+        main.schedule_summary = lambda uid: None   # 背景摘要只在 test_summary 開啟，不干擾既有測試
         main._config = {"restaurant_info": "", "keyword_replies": []}
         main._config_sha = ""
         main._config_source = "none"
         main._config_last_remote_try = 0.0
+        main._config_path = None    # 預設沒有 volume；需要的測試自己指定暫存目錄
+        main._images_dir = None
         main._anthropic_client = anthropic.Anthropic(
             api_key="test-fake-anthropic-key", base_url=ANTHROPIC_URL, max_retries=0, timeout=main.ANTHROPIC_TIMEOUT)
+        reset_history_state()
         ANTH["script"].clear()
         ANTH["requests"].clear()
 
@@ -178,6 +201,8 @@ class LLMTestBase(unittest.TestCase):
         for n, v in self._saved.items():
             setattr(main, n, v)
         main._anthropic_client = None
+        main.schedule_summary = REAL_SCHEDULE_SUMMARY
+        reset_history_state()
 
     def startup(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -267,33 +292,33 @@ class ReloadAndAdminTests(LLMTestBase):
     def test_admin_update_used_by_next_call(self):
         main.ADMIN_PASSWORD = "test-admin-pw"
         self.net.github_auth = gh_file(REMOTE_CFG, "sha-1")
+        tmp = tempfile.mkdtemp(prefix="linebot-config-")
+        self.addCleanup(shutil.rmtree, tmp, True)   # 只清測試自己建立的暫存目錄
+        os.environ["CONFIG_PATH"] = os.path.join(tmp, "config.json")
+        self.addCleanup(os.environ.pop, "CONFIG_PATH", None)
         with contextlib.redirect_stdout(io.StringIO()):
             with self.client() as c:   # 進入時會跑 startup
                 new_cfg = {"restaurant_info": "後台新版：營業到 22:00", "keyword_replies": []}
                 r = c.post("/admin/config", json=new_cfg, headers={"X-Admin-Password": "test-admin-pw"})
         self.assertEqual(r.json(), {"ok": True})
-        self.assertEqual(self.net.puts[-1]["json"]["sha"], "sha-1")
-        self.assertEqual(main._config_source, "admin")
+        self.assertEqual(self.net.puts, [], "儲存不可推送 GitHub")
+        self.assertEqual(main._config_source, "volume")
         self.ask()
         self.assertEqual(self.claude_body()["system"], "後台新版：營業到 22:00")
 
-    def test_admin_save_after_local_fallback_fetches_sha(self):
-        self.net.github_auth = ConnectionError("down")
-        self.net.github_public = ConnectionError("down")
-        self.startup()
-        self.assertEqual((main._config_source, main._config_sha), ("local", ""))
-        self.net.github_auth = gh_file(REMOTE_CFG, "current-remote-sha")
-        main._config = {"restaurant_info": "後台編輯", "keyword_replies": []}
-        with contextlib.redirect_stdout(io.StringIO()):
-            ok = main._push_config("update config via admin panel")
-        self.assertTrue(ok)
-        self.assertEqual(self.net.puts[-1]["json"]["sha"], "current-remote-sha")
-
-    def test_push_without_token_does_not_call_github(self):
-        main.GITHUB_TOKEN = ""
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(main._push_config("x"))
+    def test_admin_save_without_volume_reports_not_connected(self):
+        main.ADMIN_PASSWORD = "test-admin-pw"
+        new_cfg = {"restaurant_info": "後台編輯", "keyword_replies": []}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            r = self.client().post("/admin/config", json=new_cfg, headers={"X-Admin-Password": "test-admin-pw"})
+        self.assertFalse(r.json()["ok"])
+        self.assertIn("尚未接上儲存空間", r.json()["error"])
+        self.assertIn("尚未接上儲存空間", out.getvalue())
         self.assertEqual(self.net.puts, [])
+
+    def test_github_push_code_removed(self):
+        for name in ("_push_config", "_fetch_remote_sha", "upload_image_to_github"):
+            self.assertFalse(hasattr(main, name), name)
 
     def test_reload_success_and_failure_keeps_existing(self):
         main.ADMIN_PASSWORD = "test-admin-pw"
