@@ -11,6 +11,7 @@ import asyncio
 import tempfile
 import time
 import threading
+import unicodedata
 import uuid
 import requests
 from pathlib import Path
@@ -1675,6 +1676,94 @@ def find_images_in_text(text: str) -> list[str]:
                 break
     return found[:4]
 
+# ── 圖文選單略過文字（存在 volume 的 config.json） ───────────────
+# 官方帳號圖文選單按鈕送出的文字由 LINE 官方帳號自己的自動回覆處理；象象完全不回，只記錄對話。
+# 清單放在 _config["rich_menu_skip"]，跟其他設定一起原子寫入與備份；只用獨立 API 增減，
+# 後台儲存其他設定時一律沿用伺服器目前的清單，舊頁面不會用過期資料覆蓋。
+RICH_MENU_SKIP_KEY = "rich_menu_skip"
+RICH_MENU_SKIP_TEXT_MAX = 300   # LINE 圖文選單 message action 文字上限
+RICH_MENU_SKIP_NOTE_MAX = 100
+RICH_MENU_SKIP_LIMIT = 200
+SYSTEM_COMMANDS = ("/myid", DONE_KEYWORD)   # 系統指令維持原本行為，不會被略過
+
+def normalize_skip_text(text: str) -> str:
+    """去除前後空白、全形半形統一（NFKC）、不分大小寫（casefold）。"""
+    s = unicodedata.normalize("NFKC", text.strip()).strip().casefold()
+    return unicodedata.normalize("NFKC", s)
+
+def rich_menu_skip_items(cfg: dict | None = None) -> list[dict]:
+    """讀取清單；舊設定沒有這個欄位或格式不對時視為空清單，壞掉的單筆略過。"""
+    cfg = _config if cfg is None else cfg
+    raw = cfg.get(RICH_MENU_SKIP_KEY) if isinstance(cfg, dict) else None
+    if not isinstance(raw, list):
+        return []
+    items = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not normalize_skip_text(item["text"]):
+            continue
+        note = item.get("note")
+        items.append({"text": item["text"], "note": note if isinstance(note, str) else ""})
+    return items
+
+def is_rich_menu_skip(text: str) -> bool:
+    """整則訊息（去前後空白、正規化後）與清單某一項完全相同才算；部分包含不算。"""
+    if not isinstance(text, str) or text.strip() in SYSTEM_COMMANDS:
+        return False
+    key = normalize_skip_text(text)
+    return bool(key) and any(normalize_skip_text(i["text"]) == key for i in rich_menu_skip_items())
+
+def rich_menu_skip_storage_warning() -> str:
+    return "" if _config_path else NO_VOLUME_MSG
+
+def _rich_menu_history_flags(user_id: str) -> dict:
+    flags = {"rich_menu": True}
+    if is_ai_muted(user_id):
+        flags["muted"] = True
+    elif is_human_mode(user_id):
+        flags["human_mode"] = True
+    return flags
+
+def _store_rich_menu_skip(items: list[dict], message: str) -> tuple[bool, str]:
+    """只換掉清單、保留其他設定；呼叫端須持有 _config_lock。"""
+    return _store_config({**_config, RICH_MENU_SKIP_KEY: items}, message)
+
+def add_rich_menu_skip(text: str, note: str = "") -> dict:
+    """新增一項；重複（正規化後相同）時 raise ValueError。回傳 {item, items, saved, error}。"""
+    text, note = text.strip(), note.strip()
+    with _config_lock:
+        items = rich_menu_skip_items()
+        key = normalize_skip_text(text)
+        if any(normalize_skip_text(i["text"]) == key for i in items):
+            raise ValueError("清單裡已經有相同的文字（不分大小寫、全形半形）")
+        if len(items) >= RICH_MENU_SKIP_LIMIT:
+            raise ValueError(f"最多只能有 {RICH_MENU_SKIP_LIMIT} 項")
+        item = {"text": text, "note": note}
+        saved, error = _store_rich_menu_skip(items + [item], "後台新增圖文選單略過文字")
+        current = rich_menu_skip_items()
+    print(f"[rich-menu] added total={len(current)} saved={saved}")
+    return {"item": item, "items": current, "saved": saved, "error": error}
+
+def remove_rich_menu_skip(text: str) -> dict:
+    """依正規化後的文字移除；不在清單時 removed=False、不寫檔。"""
+    with _config_lock:
+        items = rich_menu_skip_items()
+        key = normalize_skip_text(text)
+        kept = [i for i in items if normalize_skip_text(i["text"]) != key]
+        removed = len(kept) != len(items)
+        saved, error = (_store_rich_menu_skip(kept, "後台移除圖文選單略過文字") if removed
+                        else (bool(_config_path), ""))
+        current = rich_menu_skip_items()
+    print(f"[rich-menu] removed={removed} total={len(current)} saved={saved}")
+    return {"removed": removed, "items": current, "saved": saved, "error": error}
+
+def _store_admin_config(cfg: dict) -> tuple[bool, str]:
+    """後台儲存餐廳資料／關鍵字：清單一律沿用伺服器目前的版本，不採用頁面送來的（可能過期）。"""
+    with _config_lock:
+        cfg = {k: v for k, v in cfg.items() if k != RICH_MENU_SKIP_KEY}
+        if RICH_MENU_SKIP_KEY in _config:
+            cfg[RICH_MENU_SKIP_KEY] = _config[RICH_MENU_SKIP_KEY]
+        return _store_config(cfg, "後台儲存設定")
+
 # ── 清理 Markdown 符號 ───────────────────────────────────────────
 def strip_markdown(text: str) -> str:
     text = re.sub(r'^#{1,6}\s*', '', text, flags=re.MULTILINE)   # ## 標題
@@ -1841,7 +1930,15 @@ async def process_buffered(user_id: str):
         return
     # 同一使用者依序處理：上一批還在等 AI 時，這批等它回完，才讀得到上一輪的回覆
     async with _user_process_lock(user_id):
-        await _reply_buffered(user_id, "\n".join(messages), reply_token)
+        # 進入緩衝後才新增的圖文選單略過文字：處理時排除，只記錄，其他訊息照常處理
+        kept = []
+        for m in messages:
+            if is_rich_menu_skip(m):
+                await asyncio.to_thread(append_history, user_id, "user", m, **_rich_menu_history_flags(user_id))
+            else:
+                kept.append(m)
+        if kept:
+            await _reply_buffered(user_id, "\n".join(kept), reply_token)
 
 async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     if is_ai_muted(user_id):
@@ -1921,12 +2018,21 @@ async def webhook(request: Request):
         _recent_users[user_id] = {"last_msg": user_msg[:60], "timestamp": time.time()}
         await asyncio.to_thread(record_user_activity, user_id, user_msg)
 
+        rich_menu = is_rich_menu_skip(user_msg)
+
         if is_ai_muted(user_id):
             # 不由 AI 回覆名單：不限流警告、不回覆、/done 無效，只記錄訊息；/myid 照常回覆
             if user_msg == "/myid":
                 await asyncio.to_thread(reply_text, reply_token, f"你的 LINE User ID：\n{user_id}")
             else:
-                await asyncio.to_thread(append_history, user_id, "user", user_msg, muted=True)
+                flags = _rich_menu_history_flags(user_id) if rich_menu else {"muted": True}
+                await asyncio.to_thread(append_history, user_id, "user", user_msg, **flags)
+            continue
+
+        if rich_menu:
+            # 圖文選單按鈕的文字：官方帳號自動回覆已經回答，象象完全不回、不限流警告；
+            # 不進 5 秒緩衝，也不取消或延後已在緩衝中的其他訊息
+            await asyncio.to_thread(append_history, user_id, "user", user_msg, **_rich_menu_history_flags(user_id))
             continue
 
         if is_rate_limited(user_id):
@@ -1973,7 +2079,7 @@ async def api_update_config(request: Request):
         cfg = None
     if not _valid_config(cfg):
         return JSONResponse({"ok": False, "error": "設定格式不正確"}, status_code=400)
-    ok, error = await asyncio.to_thread(_store_config, cfg, "後台儲存設定")
+    ok, error = await asyncio.to_thread(_store_admin_config, cfg)
     return {"ok": True} if ok else {"ok": False, "error": error}
 
 @app.post("/admin/upload")
@@ -2099,6 +2205,61 @@ def api_remove_ai_muted(user_id: str, request: Request):
     removed, saved = remove_ai_muted(user_id)
     return {"ok": True, "removed": removed, "saved": saved, "human_mode": is_human_mode(user_id),
             "warning": ai_muted_storage_warning()}
+
+# ── 圖文選單略過文字 API ─────────────────────────────────────────
+def _rich_menu_skip_response(result: dict | None = None) -> dict:
+    out = {"ok": True, "persistent": bool(_config_path), "warning": rich_menu_skip_storage_warning(),
+           "items": rich_menu_skip_items()}
+    if result is not None:
+        out.update({k: v for k, v in result.items() if k != "error"})
+    return out
+
+async def _json_body(request: Request):
+    try:
+        return await request.json()
+    except Exception:
+        return None
+
+@app.get("/admin/rich-menu-skip")
+def api_list_rich_menu_skip(request: Request):
+    require_auth(request)
+    return _rich_menu_skip_response()
+
+@app.post("/admin/rich-menu-skip")
+async def api_add_rich_menu_skip(request: Request):
+    require_auth(request)
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        return _bad_request("格式不正確")
+    text, note = body.get("text"), body.get("note", "")
+    if note is None:
+        note = ""
+    if not isinstance(text, str) or not normalize_skip_text(text):
+        return _bad_request("請輸入要略過的文字")
+    if len(text.strip()) > RICH_MENU_SKIP_TEXT_MAX:
+        return _bad_request(f"文字最多 {RICH_MENU_SKIP_TEXT_MAX} 個字")
+    if normalize_skip_text(text) in {normalize_skip_text(c) for c in SYSTEM_COMMANDS}:
+        return _bad_request("系統指令（/myid、/done）不能加入")
+    if not isinstance(note, str) or len(note.strip()) > RICH_MENU_SKIP_NOTE_MAX:
+        return _bad_request(f"備註最多 {RICH_MENU_SKIP_NOTE_MAX} 個字")
+    try:
+        result = await asyncio.to_thread(add_rich_menu_skip, text, note)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
+    if not result["saved"] and _config_path:
+        return JSONResponse({"ok": False, "error": result["error"]}, status_code=500)
+    return _rich_menu_skip_response(result)
+
+@app.post("/admin/rich-menu-skip/remove")
+async def api_remove_rich_menu_skip(request: Request):
+    require_auth(request)
+    body = await _json_body(request)
+    if not isinstance(body, dict) or not isinstance(body.get("text"), str) or not normalize_skip_text(body["text"]):
+        return _bad_request("格式不正確")
+    result = await asyncio.to_thread(remove_rich_menu_skip, body["text"])
+    if result["removed"] and not result["saved"] and _config_path:
+        return JSONResponse({"ok": False, "error": result["error"]}, status_code=500)
+    return _rich_menu_skip_response(result)
 
 @app.get("/admin/versions")
 def api_list_versions(request: Request):
@@ -2249,6 +2410,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <div class="tab" onclick="switchTab('info')">餐廳資料</div>
     <div class="tab" onclick="switchTab('humans')">接管管理</div>
     <div class="tab" onclick="switchTab('muted')">不由 AI 回覆</div>
+    <div class="tab" onclick="switchTab('richmenu')">圖文選單略過文字</div>
     <div class="tab" onclick="switchTab('versions')">版本記錄</div>
   </div>
 
@@ -2309,6 +2471,23 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <p style="font-size:12px;color:#666;margin-bottom:12px">最近傳過訊息或有對話記錄的顧客，最新的在最上面。</p>
     <input type="text" id="mutedFilter" placeholder="搜尋名稱、訊息或 User ID" oninput="renderMutedCandidates()" />
     <div id="mutedCandidates"></div>
+  </div>
+
+  <div id="tab-richmenu" class="container hidden">
+    <div class="section-header">
+      <span class="section-title">圖文選單略過文字</span>
+      <button class="btn-outline btn-sm" onclick="loadRichMenuSkip()">重新整理</button>
+    </div>
+    <p style="font-size:12px;color:#666;margin-bottom:12px">LINE 官方帳號圖文選單按鈕送出的文字，官方帳號的自動回覆已經會回答。顧客傳來的訊息（去掉前後空白後）和這裡某一項完全一樣時（不分大小寫、全形半形），象象就不回覆，只記錄在對話歷史；只有部分相同的訊息仍會正常回覆。</p>
+    <div id="richMenuStorageWarn" class="warn-box hidden"></div>
+    <div class="card">
+      <label for="richMenuText">按鈕送出的文字</label>
+      <input type="text" id="richMenuText" autocomplete="off" maxlength="300" placeholder="例如：菜單、營業時間、訂位" />
+      <label for="richMenuNote">備註（選填）</label>
+      <input type="text" id="richMenuNote" maxlength="100" placeholder="例如：左上角按鈕" />
+      <button class="btn-green btn-full" id="richMenuAddBtn" onclick="addRichMenuSkip()">新增略過文字</button>
+    </div>
+    <div id="richMenuList"></div>
   </div>
 
   <div id="tab-versions" class="container hidden">
@@ -2396,13 +2575,14 @@ function doLogout() {
 
 // ── Tabs ──────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['keywords','info','humans','muted','versions'];
+  const names = ['keywords','info','humans','muted','richmenu','versions'];
   document.querySelectorAll('.tab').forEach((el, i) => el.classList.toggle('active', names[i] === name));
   names.forEach(n =>
     document.getElementById('tab-' + n).classList.toggle('hidden', n !== name)
   );
   if (name === 'humans') loadHumans();
   if (name === 'muted') { loadMuted(); loadMutedCandidates(); }
+  if (name === 'richmenu') loadRichMenuSkip();
   if (name === 'versions') loadVersions();
 }
 
@@ -2538,6 +2718,51 @@ function removeMuted(userId, name) {
     loadMuted();
     loadMutedCandidates();
   }).catch(e => showToast(e.message, true));
+}
+
+// ── 圖文選單略過文字 ──────────────────────────────────────────
+// 只用獨立 API 增減，伺服器以目前清單為準，不會用頁面上的舊資料覆蓋
+function loadRichMenuSkip() {
+  adminFetch('/rich-menu-skip').then(renderRichMenuSkip).catch(e => showToast(e.message, true));
+}
+
+function renderRichMenuSkip(data) {
+  const warn = document.getElementById('richMenuStorageWarn');
+  warn.textContent = data.warning || '';
+  warn.classList.toggle('hidden', !data.warning);
+  const el = document.getElementById('richMenuList');
+  el.replaceChildren();
+  const items = data.items || [];
+  if (!items.length) { el.append(emptyBox('清單是空的')); return; }
+  for (const it of items) {
+    el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
+      h('div', { style: 'flex:1;min-width:0' },
+        h('div', { className: 'user-name' }, it.text),
+        it.note ? h('div', { style: 'margin-top:6px' }, h('span', { className: 'tag' }, it.note)) : null),
+      h('button', { className: 'btn-red btn-sm', 'data-action': 'remove-rich-menu',
+                    onclick: () => removeRichMenuSkip(it.text) }, '移除'))));
+  }
+}
+
+function addRichMenuSkip() {
+  const textEl = document.getElementById('richMenuText');
+  const noteEl = document.getElementById('richMenuNote');
+  const text = textEl.value.trim();
+  if (!text) { showToast('請輸入要略過的文字', true); return; }
+  adminFetch('/rich-menu-skip', 'POST', { text: text, note: noteEl.value.trim() }).then(r => {
+    showToast(r.warning ? '已新增（' + r.warning + '）' : '已新增', !!r.warning);
+    textEl.value = '';
+    noteEl.value = '';
+    renderRichMenuSkip(r);
+  }).catch(e => { showToast(e.message, true); loadRichMenuSkip(); });
+}
+
+function removeRichMenuSkip(text) {
+  if (!confirm('確定移除「' + text + '」？移除後顧客按這個按鈕，象象也會回覆。')) return;
+  adminFetch('/rich-menu-skip/remove', 'POST', { text: text }).then(r => {
+    showToast(r.removed ? (r.warning ? '已移除（' + r.warning + '）' : '已移除') : '清單裡已經沒有這一項', !!r.warning);
+    renderRichMenuSkip(r);
+  }).catch(e => { showToast(e.message, true); loadRichMenuSkip(); });
 }
 
 let mutedCandidatesTimer = null;
@@ -2876,6 +3101,7 @@ function restoreVersion(i) {
       renderRules();
       showToast('已還原');
       loadVersions();
+      loadRichMenuSkip();
     } else {
       showToast(r.error ? '還原失敗：' + r.error : '還原失敗', true);
     }

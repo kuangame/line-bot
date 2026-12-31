@@ -828,7 +828,7 @@ class AdminPageTests(unittest.TestCase):
 
     def test_tab_and_controls(self):
         self.assertIn("switchTab('muted')\">不由 AI 回覆</div>", self.page)
-        self.assertIn("names = ['keywords','info','humans','muted','versions']", self.script)
+        self.assertIn("names = ['keywords','info','humans','muted','richmenu','versions']", self.script)
         tab = self.page.split('id="tab-muted"')[1].split('id="tab-versions"')[0]
         for needle in ('id="mutedUid"', 'id="mutedNote"', "addMutedFromForm()", 'id="mutedList"',
                        'id="mutedCandidates"', "loadMutedCandidates()", 'id="mutedStorageWarn"', "熟客／廠商／員工"):
