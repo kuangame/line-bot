@@ -468,7 +468,7 @@ class AdminPageTests(unittest.TestCase):
 
     def test_tab_and_controls(self):
         self.assertIn("switchTab('richmenu')\">圖文選單略過文字</div>", self.page)
-        self.assertIn("names = ['keywords','info','humans','muted','richmenu','versions']", self.script)
+        self.assertIn("names = ['keywords','info','humans','muted','memory','richmenu','versions']", self.script)
         self.assertIn("if (name === 'richmenu') loadRichMenuSkip();", self.func("switchTab"))
         tab = self.page.split('id="tab-richmenu"')[1].split('id="tab-versions"')[0]
         for needle in ('id="richMenuText"', 'id="richMenuNote"', 'maxlength="300"', 'maxlength="100"',

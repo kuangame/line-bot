@@ -5,6 +5,7 @@ import hashlib
 import base64
 import json
 import html as html_lib
+import calendar
 import math
 import shutil
 import asyncio
@@ -642,6 +643,7 @@ _history_backed_up: set[str] = set()                 # 本次執行已備份過�
 _history_locks: dict[str, threading.Lock] = {}
 _history_locks_guard = threading.Lock()
 _user_process_locks: dict[str, asyncio.Lock] = {}    # 同一使用者的回覆依序處理
+_memory_epoch: dict[str, int] = {}                   # 清空／復原記憶時 +1；背景摘要寫入前比對，避免寫回舊摘要
 
 def _parse_context_limit(raw: str | None) -> tuple[int, bool]:
     """回傳 (則數, 是否有效)；未設定或無效時用預設值。"""
@@ -884,16 +886,24 @@ def load_summary_state(user_id: str) -> dict:
             _summary_mem[user_id] = state
         return dict(state)
 
-def save_summary_state(user_id: str, state: dict):
-    """先更新記憶體，再 atomic 寫檔；寫檔失敗只記警告（不影響歷史檔）。"""
+def memory_epoch(user_id: str) -> int:
     with _user_history_lock(user_id):
+        return _memory_epoch.get(user_id, 0)
+
+def save_summary_state(user_id: str, state: dict, epoch: int | None = None) -> bool:
+    """先更新記憶體，再 atomic 寫檔；寫檔失敗只記警告（不影響歷史檔）。
+    有給 epoch 時，期間記憶被清空或復原過就不寫入，回傳 False。"""
+    with _user_history_lock(user_id):
+        if epoch is not None and _memory_epoch.get(user_id, 0) != epoch:
+            return False
         _summary_mem[user_id] = dict(state)
         if not _history_dir:
-            return
+            return True
         try:
             _atomic_write_json(_summary_file(user_id), state)
         except Exception as e:
             print(f"[summary] 警告：摘要寫入失敗，暫存在記憶體 ({type(e).__name__})")
+        return True
 
 def get_summary(user_id: str) -> str:
     try:
@@ -979,6 +989,7 @@ def update_summary(user_id: str) -> bool:
     updated = False
     try:
         for _ in range(SUMMARY_MAX_BATCHES):
+            epoch = memory_epoch(user_id)   # 先記下世代再讀；摘要期間被清空／復原就捨棄結果
             history = load_history(user_id)
             state = load_summary_state(user_id)
             pending = _summary_pending(history, state)
@@ -986,12 +997,14 @@ def update_summary(user_id: str) -> bool:
                 break
             batch = pending[:SUMMARY_BATCH]
             new_summary = summarize_with_llm(state.get("summary", ""), batch)
-            save_summary_state(user_id, {
+            if not save_summary_state(user_id, {
                 "summary": new_summary,
                 "summarized_count": _summary_start(history, state) + len(batch),
                 "last_id": batch[-1].get("id"),
                 "updated_at": time.time(),
-            })
+            }, epoch=epoch):
+                print("[summary] 摘要期間對話記憶已清空或復原，捨棄這次結果")
+                break
             updated = True
             print(f"[summary] updated messages={len(batch)} chars={len(new_summary)}")
     except Exception as e:
@@ -1574,6 +1587,364 @@ def start_name_fill(users: list[dict]) -> threading.Thread | None:
 def name_fill_running() -> bool:
     t = _name_fill_thread
     return t is not None and t.is_alive()
+
+# ── 清空／復原對話記憶（後台，每位顧客） ─────────────────────────
+# 清空不硬刪除：歷史與摘要檔移到 <歷史目錄>/archive/<sha256>-<UTC 時間>[-n].jsonl / .summary.json；
+# 復原後移到 archive/restored/，不會重複復原。檔名只用 user_id 的 sha256 與時間，不會路徑穿越；
+# archive 是子目錄，不會被當成一般顧客歷史重新索引。沒有 volume 時封存只存在記憶體。
+# 接管狀態與「不由 AI 回覆」名單完全不動；日誌只印筆數，不印 user ID、對話或摘要。
+ARCHIVE_SUBDIR = "archive"
+RESTORED_SUBDIR = "restored"
+ARCHIVE_NAME_RE = re.compile(r"^([0-9a-f]{64})-(\d{8}T\d{12}Z)(?:-(\d{1,4}))?\.(jsonl|summary\.json)$")
+ARCHIVE_EXTS = ("jsonl", "summary.json")
+MEMORY_SNIPPET_CHARS = 80
+MEMORY_LOCK_WAIT = 30.0        # 清空／復原最多等這位顧客進行中的回覆幾秒
+MEMORY_NO_VOLUME_MSG = "尚未接上儲存空間（Railway Volume），對話記憶與封存只存在記憶體，重新啟動後會遺失"
+
+_archive_mem: dict[str, list[dict]] = {}   # 記憶體模式的封存 {user_id: [{id, cleared_at, history, summary, restored_at}]}
+
+def _user_hash(user_id: str) -> str:
+    return hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+
+def _archive_dir() -> str:
+    return os.path.join(_history_dir, ARCHIVE_SUBDIR)
+
+def _restored_dir() -> str:
+    return os.path.join(_archive_dir(), RESTORED_SUBDIR)
+
+def _safe_subdir(path: str) -> bool:
+    """封存目錄必須是歷史目錄底下真正的子目錄（不能是 symlink 指到別處）。"""
+    if os.path.islink(path):
+        return False
+    real, root = os.path.realpath(path), os.path.realpath(_history_dir)
+    return real.startswith(root + os.sep)
+
+def _archive_stamp() -> str:
+    t = time.time()
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(t)) + f"{int((t % 1) * 1_000_000):06d}Z"
+
+def _archive_sort_key(base: str) -> tuple:
+    stamp, _, n = base.split("-", 1)[1].partition("-")
+    return stamp, int(n or 0)
+
+def _list_disk_archives(directory: str, uhash: str | None = None) -> dict[str, dict[str, set]]:
+    """回傳 {sha256: {base: {副檔名}}}；只認符合格式的檔名，其他檔案一律忽略。"""
+    out: dict[str, dict[str, set]] = {}
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return out
+    except Exception as e:
+        print(f"[memory] 警告：無法讀取封存目錄 ({type(e).__name__})")
+        return out
+    for name in names:
+        m = ARCHIVE_NAME_RE.match(name)
+        if not m or (uhash and m.group(1) != uhash) or not os.path.isfile(os.path.join(directory, name)):
+            continue
+        base = name[:-len(m.group(4)) - 1]
+        out.setdefault(m.group(1), {}).setdefault(base, set()).add(m.group(4))
+    return out
+
+def _user_archives(user_id: str) -> list[dict]:
+    """這位顧客尚未復原的封存（舊 → 新）：[{id, cleared_at}]。"""
+    if not _history_dir:
+        return [{"id": a["id"], "cleared_at": a["cleared_at"]}
+                for a in _archive_mem.get(user_id, []) if not a.get("restored_at")]
+    uhash = _user_hash(user_id)
+    bases = _list_disk_archives(_archive_dir(), uhash).get(uhash, {})
+    return [{"id": b.split("-", 1)[1], "cleared_at": _stamp_to_ts(b)} for b in sorted(bases, key=_archive_sort_key)]
+
+def _restored_count(user_id: str) -> int:
+    if not _history_dir:
+        return sum(1 for a in _archive_mem.get(user_id, []) if a.get("restored_at"))
+    uhash = _user_hash(user_id)
+    return len(_list_disk_archives(_restored_dir(), uhash).get(uhash, {}))
+
+def _stamp_to_ts(base: str) -> float | None:
+    stamp = _archive_sort_key(base)[0]
+    try:
+        return calendar.timegm(time.strptime(stamp[:15], "%Y%m%dT%H%M%S")) + int(stamp[15:21]) / 1e6
+    except Exception:
+        return None
+
+def _unique_base(uhash: str) -> str:
+    """封存檔名不和既有封存（含已復原）衝突；呼叫端持有這位顧客的歷史鎖。"""
+    stamp = _archive_stamp()
+    for n in range(10000):
+        base = f"{uhash}-{stamp}" + (f"-{n}" if n else "")
+        if not any(os.path.lexists(os.path.join(d, f"{base}.{ext}"))
+                   for d in (_archive_dir(), _restored_dir()) for ext in ARCHIVE_EXTS):
+            return base
+    raise RuntimeError("archive name exhausted")
+
+def _move_no_overwrite(src: str, dst: str):
+    if os.path.lexists(dst):
+        raise FileExistsError("archive target exists")
+    os.replace(src, dst)
+
+def _dedupe_records(records: list[dict]) -> list[dict]:
+    seen, out = set(), []
+    for r in records:
+        rid = r.get("id")
+        if rid and rid in seen:
+            continue
+        if rid:
+            seen.add(rid)
+        out.append(r)
+    return out
+
+def _summary_is_empty(state: dict | None) -> bool:
+    return not state or (not (state.get("summary") or "").strip() and not state.get("summarized_count"))
+
+def _bump_memory_epoch_locked(user_id: str):
+    """呼叫端持有歷史鎖：之後進行中的摘要一律捨棄，排隊的重跑也取消。"""
+    _memory_epoch[user_id] = _memory_epoch.get(user_id, 0) + 1
+    with _summary_guard:
+        _summary_rerun.discard(user_id)
+
+def _clear_index_snippet(user_id: str):
+    """顧客索引裡的最後訊息片段也屬於對話內容，一起清掉；名稱與時間保留。接管記錄不動。"""
+    with _user_index_lock:
+        entry = _user_index.get(user_id)
+        if entry and entry.get("last_msg"):
+            _user_index[user_id] = {**entry, "last_msg": ""}
+            _save_user_index()
+    info = _recent_users.get(user_id)
+    if info and info.get("last_msg"):
+        _recent_users[user_id] = {**info, "last_msg": ""}
+
+def _restore_index_snippet(user_id: str, records: list[dict]):
+    last = next((r["content"] for r in reversed(records) if r.get("role") == "user" and r.get("content")), "")
+    if not last:
+        return
+    with _user_index_lock:
+        entry = _user_index.get(user_id)
+        if entry is not None and not entry.get("last_msg"):
+            _user_index[user_id] = {**entry, "last_msg": last[:USER_INDEX_MSG_CHARS]}
+            _save_user_index()
+
+def _clear_memory_disk_locked(user_id: str) -> dict:
+    hist_path, sum_path = _history_file(user_id), _summary_file(user_id)
+    # 1. 還沒寫進磁碟的記錄先補寫，封存才完整；寫不進去就不清空
+    pending = _history_unsaved.get(user_id)
+    if pending:
+        try:
+            _append_lines(hist_path, pending)
+            _history_unsaved.pop(user_id, None)
+        except Exception as e:
+            print(f"[memory] 警告：補寫暫存記錄失敗，未清空 ({type(e).__name__})")
+            return {"ok": False, "error": "儲存空間寫入失敗，未清空，請稍後再試"}
+    records = _read_history_file(hist_path)
+    mem_state = _summary_mem.get(user_id)
+    file_state = _read_summary_file(sum_path) if os.path.exists(sum_path) else None
+    state = mem_state if mem_state is not None else file_state
+    has_history = os.path.exists(hist_path)
+    has_summary = not _summary_is_empty(state) or file_state is not None
+    if not has_history and not has_summary:
+        return {"ok": True, "cleared": False, "archived_messages": 0, "summary": False}
+    adir = _archive_dir()
+    if os.path.lexists(adir) and not _safe_subdir(adir):
+        print("[memory] 警告：封存目錄不安全（symlink 或不在歷史目錄內），未清空")
+        return {"ok": False, "error": "封存目錄設定異常，未清空"}
+    try:
+        os.makedirs(adir, exist_ok=True)
+        base = _unique_base(_user_hash(user_id))
+    except Exception as e:
+        print(f"[memory] 警告：無法建立封存目錄，未清空 ({type(e).__name__})")
+        return {"ok": False, "error": "無法建立封存目錄，未清空"}
+    a_hist, a_sum = os.path.join(adir, base + ".jsonl"), os.path.join(adir, base + ".summary.json")
+    sum_moved = sum_written = False
+    try:
+        # 2. 摘要先移；記憶體裡的摘要比檔案新（上次寫檔失敗）時，以記憶體版本存進封存
+        if file_state is not None:
+            _move_no_overwrite(sum_path, a_sum)
+            sum_moved = True
+        if not _summary_is_empty(mem_state) and mem_state != file_state:
+            _atomic_write_json(a_sum, mem_state)
+            sum_written = True
+        # 3. 再移歷史；失敗就把摘要放回原位，整個清空不生效
+        if has_history:
+            _move_no_overwrite(hist_path, a_hist)
+    except Exception as e:
+        if sum_moved or sum_written:
+            try:
+                os.replace(a_sum, sum_path)
+            except Exception as e2:
+                print(f"[memory] 警告：摘要放回原位失敗 ({type(e2).__name__})")
+        print(f"[memory] 警告：封存失敗，未清空 ({type(e).__name__})")
+        return {"ok": False, "error": "封存失敗，未清空，請稍後再試"}
+    return {"ok": True, "cleared": True, "archived_messages": len(records), "summary": not _summary_is_empty(state),
+            "archive_id": base.split("-", 1)[1]}
+
+def _clear_memory_mem_locked(user_id: str) -> dict:
+    records = _dedupe_records(_history_mem.get(user_id, []) + _history_unsaved.get(user_id, []))
+    state = _summary_mem.get(user_id)
+    if not records and _summary_is_empty(state):
+        return {"ok": True, "cleared": False, "archived_messages": 0, "summary": False}
+    aid = _archive_stamp()
+    _archive_mem.setdefault(user_id, []).append({
+        "id": aid, "cleared_at": time.time(), "history": records,
+        "summary": dict(state) if state else _empty_summary_state(), "restored_at": None})
+    _history_mem.pop(user_id, None)
+    return {"ok": True, "cleared": True, "archived_messages": len(records), "summary": not _summary_is_empty(state),
+            "archive_id": aid}
+
+def clear_memory(user_id: str) -> dict:
+    """清空這位顧客的對話歷史與滾動摘要（先封存，可復原）。
+    整段持有歷史鎖：與寫入歷史、摘要寫回、復原互斥；完成後世代 +1，進行中的摘要不會寫回。"""
+    with _user_history_lock(user_id):
+        result = _clear_memory_disk_locked(user_id) if _history_dir else _clear_memory_mem_locked(user_id)
+        if result["ok"]:
+            _history_unsaved.pop(user_id, None)
+            _summary_mem[user_id] = _empty_summary_state()
+            _bump_memory_epoch_locked(user_id)
+    if result["ok"]:
+        _clear_index_snippet(user_id)
+        print(f"[memory] cleared={result['cleared']} messages={result['archived_messages']} "
+              f"summary={'yes' if result['summary'] else 'no'} persistent={bool(_history_dir)}")
+    return result
+
+def _merge_summary(archived: list[dict], a_state: dict, current: list[dict], c_state: dict) -> dict | None:
+    """封存的歷史接在目前歷史之前：兩份摘要都保留；進度只算到真的摘要過的連續前段，其餘之後重新摘要。"""
+    texts = [s for s in ((a_state.get("summary") or "").strip(), (c_state.get("summary") or "").strip()) if s]
+    start_a = min(_summary_start(archived, a_state), len(archived))
+    if start_a >= len(archived):
+        count = len(archived) + min(_summary_start(current, c_state), len(current))
+    else:
+        count = start_a   # 封存還有沒摘要的部分：從那裡重新摘要（目前的新對話可能重複摘要，但不會遺失）
+    if not texts and not count:
+        return None
+    merged = archived + current
+    if _summary_is_empty(c_state):
+        updated = a_state.get("updated_at")
+    else:
+        updated = time.time()
+    return {"summary": "\n".join(texts), "summarized_count": count,
+            "last_id": merged[count - 1].get("id") if count else None, "updated_at": updated}
+
+def _restore_memory_disk_locked(user_id: str) -> dict:
+    uhash = _user_hash(user_id)
+    adir, rdir = _archive_dir(), _restored_dir()
+    if os.path.lexists(adir) and not _safe_subdir(adir):
+        return {"ok": False, "status": 500, "error": "封存目錄設定異常，無法復原"}
+    bases = _list_disk_archives(adir, uhash).get(uhash, {})
+    if not bases:
+        return {"ok": False, "status": 404, "error": "沒有可復原的封存"}
+    base = max(bases, key=_archive_sort_key)
+    a_hist, a_sum = os.path.join(adir, base + ".jsonl"), os.path.join(adir, base + ".summary.json")
+    archived = _dedupe_records(_read_history_file(a_hist)) if "jsonl" in bases[base] else []
+    a_state = _read_summary_file(a_sum) if "summary.json" in bases[base] else _empty_summary_state()
+    hist_path, sum_path = _history_file(user_id), _summary_file(user_id)
+    current = _dedupe_records(_read_history_file(hist_path) + _history_unsaved.get(user_id, []))
+    a_ids = {r.get("id") for r in archived if r.get("id")}
+    current = [r for r in current if not (r.get("id") and r["id"] in a_ids)]   # 重複復原時不會重複
+    c_state = _summary_mem.get(user_id)
+    if c_state is None:
+        c_state = _read_summary_file(sum_path) if os.path.exists(sum_path) else _empty_summary_state()
+    merged_mode = bool(current) or (os.path.exists(hist_path) and os.path.getsize(hist_path) > 0)
+    try:
+        if archived:
+            if not merged_mode:
+                with open(a_hist, "rb") as f:   # 清空後沒有新對話：原樣放回
+                    data = f.read()
+            else:
+                data = b"".join(json.dumps(r, ensure_ascii=False).encode("utf-8") + b"\n"
+                                for r in archived + current)
+            _atomic_write_bytes(hist_path, data)
+    except Exception as e:
+        print(f"[memory] 警告：寫回歷史失敗，未復原 ({type(e).__name__})")
+        return {"ok": False, "status": 500, "error": "儲存空間寫入失敗，未復原，請稍後再試"}
+    if archived:
+        _history_unsaved.pop(user_id, None)   # 已一起寫進歷史檔
+    state = _merge_summary(archived, a_state, current, c_state)
+    if state is not None:
+        _summary_mem[user_id] = state
+        try:
+            _atomic_write_json(sum_path, state)
+        except Exception as e:
+            print(f"[memory] 警告：摘要寫回失敗，暫存在記憶體 ({type(e).__name__})")
+    # 已復原的封存移到 restored/（不刪除）；移動失敗時再按一次復原也不會重複資料
+    moved = True
+    try:
+        if os.path.lexists(rdir) and not _safe_subdir(rdir):
+            raise RuntimeError("unsafe restored dir")
+        os.makedirs(rdir, exist_ok=True)
+        target = base
+        if any(os.path.lexists(os.path.join(rdir, f"{base}.{ext}")) for ext in ARCHIVE_EXTS):
+            target = _unique_base(uhash)   # 理論上不會發生；仍不覆蓋既有檔案
+        for ext in bases[base]:
+            _move_no_overwrite(os.path.join(adir, f"{base}.{ext}"), os.path.join(rdir, f"{target}.{ext}"))
+    except Exception as e:
+        moved = False
+        print(f"[memory] 警告：已復原的封存無法移到 restored ({type(e).__name__})")
+    return {"ok": True, "merged": bool(current), "restored_messages": len(archived), "archive_moved": moved,
+            "records": archived + current}
+
+def _restore_memory_mem_locked(user_id: str) -> dict:
+    entries = [a for a in _archive_mem.get(user_id, []) if not a.get("restored_at")]
+    if not entries:
+        return {"ok": False, "status": 404, "error": "沒有可復原的封存"}
+    entry = entries[-1]
+    archived = _dedupe_records(entry["history"])
+    a_ids = {r.get("id") for r in archived if r.get("id")}
+    current = _dedupe_records(_history_mem.get(user_id, []) + _history_unsaved.get(user_id, []))
+    current = [r for r in current if not (r.get("id") and r["id"] in a_ids)]
+    c_state = _summary_mem.get(user_id) or _empty_summary_state()
+    _history_mem[user_id] = archived + current
+    state = _merge_summary(archived, entry["summary"], current, c_state)
+    if state is not None:
+        _summary_mem[user_id] = state
+    entry["restored_at"] = time.time()
+    return {"ok": True, "merged": bool(current), "restored_messages": len(archived), "archive_moved": True,
+            "records": archived + current}
+
+def restore_memory(user_id: str) -> dict:
+    """復原最近一次清空：沒有新對話就原樣放回；有新訊息就把封存接在前面。與清空、寫入歷史互斥。"""
+    with _user_history_lock(user_id):
+        result = _restore_memory_disk_locked(user_id) if _history_dir else _restore_memory_mem_locked(user_id)
+        if result["ok"]:
+            _bump_memory_epoch_locked(user_id)
+    records = result.pop("records", None)
+    if result["ok"]:
+        _restore_index_snippet(user_id, records or [])
+        print(f"[memory] restored messages={result['restored_messages']} merged={result['merged']} "
+              f"persistent={bool(_history_dir)}")
+    return result
+
+def memory_status(user_id: str) -> dict:
+    history = load_history(user_id)
+    state = load_summary_state(user_id)
+    archives = _user_archives(user_id)
+    summary = (state.get("summary") or "").strip()
+    return {"messages": len(history),
+            "last_message_at": history[-1]["timestamp"] if history else None,
+            "has_summary": bool(summary),
+            "summary_snippet": summary[:MEMORY_SNIPPET_CHARS] + ("…" if len(summary) > MEMORY_SNIPPET_CHARS else ""),
+            "archives": len(archives),
+            "last_cleared_at": archives[-1]["cleared_at"] if archives else None,
+            "restored": _restored_count(user_id)}
+
+def memory_storage_warning() -> str:
+    return "" if _history_dir else MEMORY_NO_VOLUME_MSG
+
+def list_memory_users() -> dict:
+    """「對話記憶」分頁：沿用選擇清單的顧客資料，只列出有記憶或有封存的人。不呼叫 LINE API。"""
+    data = list_user_candidates(limit=10 ** 9)
+    known = {u["user_id"]: u for u in data["users"]}
+    extra = set(_ai_muted) | set(_history_mem) | set(_archive_mem)
+    for uid in extra - set(known):
+        known[uid] = {"user_id": uid, "display_name": _known_display_name(uid), "last_msg": "",
+                      "timestamp": 0.0, "muted": is_ai_muted(uid), "human_mode": is_human_mode(uid)}
+    users = []
+    for uid, u in known.items():
+        st = memory_status(uid)
+        if not (st["messages"] or st["has_summary"] or st["archives"]):
+            continue
+        users.append({"user_id": uid, "display_name": u.get("display_name") or _known_display_name(uid),
+                      "muted": u.get("muted", False), "human_mode": u.get("human_mode", False), **st})
+    users.sort(key=lambda x: -(x["last_message_at"] or x["last_cleared_at"] or 0.0))
+    return {"users": users[:CANDIDATES_LIMIT], "total": len(users), "unmapped_history": data["unmapped_history"],
+            "persistent": bool(_history_dir), "warning": memory_storage_warning()}
 
 # ── Rate limit ────────────────────────────────────────────────────
 def is_rate_limited(user_id: str) -> bool:
@@ -2198,6 +2569,7 @@ def api_list_humans(request: Request):
             "timestamp":    info["timestamp"],
             "human_mode":   is_human_mode(uid),
             "ai_muted":     is_ai_muted(uid),
+            **_memory_brief(uid),
         }
         for uid, info in sorted(_takeover_users.items(), key=lambda x: -x[1]["timestamp"])
     ]
@@ -2253,7 +2625,8 @@ def _bad_request(error: str) -> JSONResponse:
 @app.get("/admin/ai-muted")
 def api_list_ai_muted(request: Request):
     require_auth(request)
-    return {"persistent": bool(_ai_muted_path), "warning": ai_muted_storage_warning(), "users": list_ai_muted()}
+    return {"persistent": bool(_ai_muted_path), "warning": ai_muted_storage_warning(),
+            "users": [{**u, **_memory_brief(u["user_id"])} for u in list_ai_muted()]}
 
 @app.get("/admin/ai-muted/candidates")
 async def api_ai_muted_candidates(request: Request):
@@ -2295,6 +2668,69 @@ def api_remove_ai_muted(user_id: str, request: Request):
     removed, saved = remove_ai_muted(user_id)
     return {"ok": True, "removed": removed, "saved": saved, "human_mode": is_human_mode(user_id),
             "warning": ai_muted_storage_warning()}
+
+# ── 對話記憶 API ─────────────────────────────────────────────────
+def _memory_brief(user_id: str) -> dict:
+    """接管管理、不回覆名單每一列用：目前則數與可復原的封存數。"""
+    try:
+        st = memory_status(user_id)
+        return {"memory_messages": st["messages"], "memory_summary": st["has_summary"],
+                "memory_archives": st["archives"]}
+    except Exception as e:
+        print(f"[memory] 警告：讀取記憶狀態失敗 ({type(e).__name__})")
+        return {"memory_messages": 0, "memory_summary": False, "memory_archives": 0}
+
+async def _when_user_idle(user_id: str, fn):
+    """等這位顧客進行中的回覆跑完再執行（回覆也依序等待清空／復原），回傳 None 表示等太久。"""
+    lock = _user_process_lock(user_id)
+    try:
+        await asyncio.wait_for(lock.acquire(), MEMORY_LOCK_WAIT)
+    except asyncio.TimeoutError:
+        return None
+    try:
+        return await asyncio.to_thread(fn, user_id)
+    finally:
+        lock.release()
+
+def _memory_user_response(user_id: str, result: dict) -> dict:
+    return {**result, **memory_status(user_id), "user_id": user_id, "human_mode": is_human_mode(user_id),
+            "ai_muted": is_ai_muted(user_id), "persistent": bool(_history_dir), "warning": memory_storage_warning()}
+
+@app.get("/admin/memory")
+async def api_list_memory(request: Request):
+    """缺名稱的人沿用選擇清單的背景補齊（最多等 NAME_FILL_WAIT 秒，之後前端稍後重新整理）。"""
+    require_auth(request)
+    data = await asyncio.to_thread(list_memory_users)
+    fill = start_name_fill(data["users"])
+    if fill is not None:
+        await asyncio.to_thread(fill.join, NAME_FILL_WAIT)
+        data = await asyncio.to_thread(list_memory_users)
+    data["names_pending"] = name_fill_running() or bool(_names_to_fill(data["users"]))
+    return data
+
+@app.post("/admin/memory/{user_id}/clear")
+async def api_clear_memory(user_id: str, request: Request):
+    require_auth(request)
+    if not LINE_USER_ID_RE.match(user_id):
+        return _bad_request("LINE User ID 格式不正確")
+    result = await _when_user_idle(user_id, clear_memory)
+    if result is None:
+        return JSONResponse({"ok": False, "error": "這位客人的回覆正在處理中，請稍後再試"}, status_code=409)
+    if not result["ok"]:
+        return JSONResponse({"ok": False, "error": result["error"]}, status_code=500)
+    return await asyncio.to_thread(_memory_user_response, user_id, result)
+
+@app.post("/admin/memory/{user_id}/restore")
+async def api_restore_memory(user_id: str, request: Request):
+    require_auth(request)
+    if not LINE_USER_ID_RE.match(user_id):
+        return _bad_request("LINE User ID 格式不正確")
+    result = await _when_user_idle(user_id, restore_memory)
+    if result is None:
+        return JSONResponse({"ok": False, "error": "這位客人的回覆正在處理中，請稍後再試"}, status_code=409)
+    if not result["ok"]:
+        return JSONResponse({"ok": False, "error": result["error"]}, status_code=result.get("status", 500))
+    return await asyncio.to_thread(_memory_user_response, user_id, result)
 
 # ── 圖文選單略過文字 API ─────────────────────────────────────────
 def _rich_menu_skip_response(result: dict | None = None) -> dict:
@@ -2500,6 +2936,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <div class="tab" onclick="switchTab('info')">餐廳資料</div>
     <div class="tab" onclick="switchTab('humans')">接管管理</div>
     <div class="tab" onclick="switchTab('muted')">不由 AI 回覆</div>
+    <div class="tab" onclick="switchTab('memory')">對話記憶</div>
     <div class="tab" onclick="switchTab('richmenu')">圖文選單略過文字</div>
     <div class="tab" onclick="switchTab('versions')">版本記錄</div>
   </div>
@@ -2561,6 +2998,17 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <p style="font-size:12px;color:#666;margin-bottom:12px">最近傳過訊息或有對話記錄的顧客，最新的在最上面。</p>
     <input type="text" id="mutedFilter" placeholder="搜尋名稱、訊息或 User ID" oninput="renderMutedCandidates()" />
     <div id="mutedCandidates"></div>
+  </div>
+
+  <div id="tab-memory" class="container hidden">
+    <div class="section-header">
+      <span class="section-title">對話記憶</span>
+      <button class="btn-outline btn-sm" onclick="loadMemory()">重新整理</button>
+    </div>
+    <p style="font-size:12px;color:#666;margin-bottom:12px">象象會記得每位客人之前聊過的內容與重點摘要。按「清空記憶」後，下次回覆就像第一次聊天一樣；舊對話會移到封存，不會真的刪掉，可以按「復原上一次清空」找回。清空不會改變接管狀態，也不會改變「不由 AI 回覆」名單。</p>
+    <div id="memoryStorageWarn" class="warn-box hidden"></div>
+    <input type="text" id="memoryFilter" placeholder="搜尋名稱、摘要或 User ID" oninput="renderMemory()" />
+    <div id="memoryList"></div>
   </div>
 
   <div id="tab-richmenu" class="container hidden">
@@ -2647,6 +3095,19 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
   </div>
 </div>
 
+<div class="overlay" id="memoryOverlay" onclick="if (event.target === this) closeMemoryDialog()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="memoryTitle">
+    <h2 id="memoryTitle">清空對話記憶</h2>
+    <div id="memoryWho" class="user-name"></div>
+    <div id="memoryWhoId" class="user-id" style="margin-bottom:12px"></div>
+    <p id="memoryDesc" style="font-size:13px;color:#ccc;line-height:1.6"></p>
+    <div class="row" style="margin-top:16px">
+      <button class="btn-red" id="memoryConfirm" style="flex:1" onclick="confirmMemoryDialog()">確認清空</button>
+      <button class="btn-outline" id="memoryCancel" onclick="closeMemoryDialog()">取消</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -2679,13 +3140,14 @@ function doLogout() {
 
 // ── Tabs ──────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['keywords','info','humans','muted','richmenu','versions'];
+  const names = ['keywords','info','humans','muted','memory','richmenu','versions'];
   document.querySelectorAll('.tab').forEach((el, i) => el.classList.toggle('active', names[i] === name));
   names.forEach(n =>
     document.getElementById('tab-' + n).classList.toggle('hidden', n !== name)
   );
   if (name === 'humans') loadHumans();
   if (name === 'muted') { loadMuted(); loadMutedCandidates(); }
+  if (name === 'memory') loadMemory();
   if (name === 'richmenu') loadRichMenuSkip();
   if (name === 'versions') loadVersions();
 }
@@ -2741,6 +3203,7 @@ function renderHumans(list) {
       ? h('span', { style: 'color:#f59e0b;font-size:12px' }, '不回覆名單中')
       : h('button', { className: 'btn-outline btn-sm', 'data-action': 'mute',
                       onclick: () => addMuted(u.user_id, '', loadHumans) }, '加入不回覆名單'));
+    actions.append(...memoryButtons(u, loadHumans));
     actions.append(h('button', { className: 'btn-red btn-sm', onclick: () => removeHuman(u.user_id) }, '刪除'));
     el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
       h('div', { style: 'flex:1;min-width:0' },
@@ -2825,8 +3288,10 @@ function renderMuted(data) {
         h('div', { className: 'user-id' }, u.user_id),
         u.note ? h('div', { style: 'margin-top:6px' }, h('span', { className: 'tag' }, u.note)) : null,
         h('div', { className: 'user-meta', style: 'margin-top:6px' }, '加入時間：' + fmtTime(u.added_at))),
-      h('button', { className: 'btn-red btn-sm', 'data-action': 'unmute',
-                    onclick: () => removeMuted(u.user_id, u.display_name) }, '移除'))));
+      h('div', { className: 'row', style: 'align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end' },
+        ...memoryButtons(u, loadMuted),
+        h('button', { className: 'btn-red btn-sm', 'data-action': 'unmute',
+                      onclick: () => removeMuted(u.user_id, u.display_name) }, '移除')))));
   }
 }
 
@@ -2860,6 +3325,121 @@ function removeMuted(userId, name) {
     loadMuted();
     loadMutedCandidates();
   }).catch(e => showToast(e.message, true));
+}
+
+// ── 對話記憶 ──────────────────────────────────────────────────
+// 名稱、摘要一律用 h()（textContent）顯示；確認視窗寫明是哪一位客人
+let memoryUsers = [];
+let memoryTimer = null;
+
+function loadMemory(attempt = 0) {
+  clearTimeout(memoryTimer);
+  adminFetch('/memory').then(data => {
+    const warn = document.getElementById('memoryStorageWarn');
+    warn.textContent = data.warning || '';
+    warn.classList.toggle('hidden', !data.warning);
+    memoryUsers = data.users || [];
+    memoryUsers.unmapped = data.unmapped_history || 0;
+    memoryUsers.pending = !!data.names_pending && attempt < 5;
+    renderMemory();
+    // 名稱在背景補齊中：稍後重新整理，最多 5 次
+    if (memoryUsers.pending) memoryTimer = setTimeout(() => loadMemory(attempt + 1), 3000);
+  }).catch(e => showToast(e.message, true));
+}
+
+function renderMemory() {
+  const el = document.getElementById('memoryList');
+  const q = document.getElementById('memoryFilter').value.trim().toLowerCase();
+  const list = memoryUsers.filter(u => !q ||
+    [u.display_name, u.summary_snippet, u.user_id].some(v => String(v || '').toLowerCase().includes(q)));
+  el.replaceChildren();
+  if (!list.length) el.append(emptyBox(q ? '找不到符合的客人' : '目前沒有客人的對話記憶'));
+  for (const u of list) {
+    const meta = [u.messages + ' 則訊息',
+                  u.last_message_at ? '最後訊息：' + fmtTime(u.last_message_at) : '目前沒有對話'];
+    const badges = h('div', { style: 'margin-top:6px;display:flex;gap:6px;flex-wrap:wrap' },
+      u.archives ? h('span', { className: 'tag' }, '封存 ' + u.archives + ' 份') : null,
+      u.restored ? h('span', { className: 'tag' }, '已復原 ' + u.restored + ' 份') : null,
+      u.human_mode ? h('span', { className: 'tag' }, '人工接管中') : null,
+      u.muted ? h('span', { className: 'tag' }, '不回覆名單中') : null);
+    el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
+      h('div', { style: 'flex:1;min-width:0' },
+        h('div', { className: 'user-name' }, u.display_name || (memoryUsers.pending ? '（正在取得名稱…）' : '（未取得名稱）')),
+        h('div', { className: 'user-id' }, u.user_id),
+        h('div', { className: 'user-meta', style: 'margin-top:6px' }, meta.join(' · ')),
+        u.summary_snippet ? h('div', { className: 'user-msg', style: 'white-space:normal;max-width:none' }, '摘要：' + u.summary_snippet) : null,
+        badges),
+      h('div', { className: 'row', style: 'align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end' },
+        ...memoryButtons({ user_id: u.user_id, display_name: u.display_name, memory_messages: u.messages,
+                           memory_summary: u.has_summary, memory_archives: u.archives }, loadMemory)))));
+  }
+  if (memoryUsers.unmapped) {
+    el.append(h('p', { style: 'font-size:12px;color:#666;margin-top:8px' },
+      '另有 ' + memoryUsers.unmapped + ' 份較早的對話記錄對應不到 User ID（顧客下次傳訊息後就會出現在這裡）。'));
+  }
+}
+
+// 每一列的「清空記憶」與「復原上一次清空」按鈕（接管管理、不回覆名單、對話記憶共用）
+function memoryButtons(u, after) {
+  const out = [];
+  if (u.memory_messages || u.memory_summary) {
+    out.push(h('button', { className: 'btn-red btn-sm', 'data-action': 'clear-memory',
+                           onclick: () => openMemoryDialog('clear', u, after) }, '清空記憶'));
+  }
+  if (u.memory_archives) {
+    out.push(h('button', { className: 'btn-outline btn-sm', 'data-action': 'restore-memory',
+                           onclick: () => openMemoryDialog('restore', u, after) },
+               '復原上一次清空（封存 ' + u.memory_archives + ' 份）'));
+  }
+  return out;
+}
+
+let memoryDialog = null;
+let memoryBusy = false;
+
+function openMemoryDialog(mode, u, after) {
+  memoryDialog = { mode, userId: u.user_id, after };
+  memoryBusy = false;
+  const clear = mode === 'clear';
+  document.getElementById('memoryTitle').textContent = clear ? '清空對話記憶' : '復原上一次清空';
+  document.getElementById('memoryWho').textContent = u.display_name || '（未取得名稱）';
+  document.getElementById('memoryWhoId').textContent = u.user_id;
+  document.getElementById('memoryDesc').textContent = clear
+    ? '確定要清空這位客人的對話記憶嗎？清空後象象回覆時不會再參考之前的對話、重點摘要和真人處理重點。舊對話會移到封存，之後可以按「復原上一次清空」找回。接管狀態和「不由 AI 回覆」名單不會改變。'
+    : '確定要復原這位客人最近一次清空的對話記憶嗎？如果清空後客人又傳了新訊息，舊對話會接在新對話前面，新訊息不會被蓋掉。';
+  const btn = document.getElementById('memoryConfirm');
+  btn.textContent = clear ? '確認清空' : '確認復原';
+  btn.className = clear ? 'btn-red' : 'btn-green';
+  btn.disabled = false;
+  document.getElementById('memoryOverlay').classList.add('open');
+}
+
+function closeMemoryDialog() {
+  if (memoryBusy) return;
+  memoryDialog = null;
+  document.getElementById('memoryOverlay').classList.remove('open');
+}
+
+function confirmMemoryDialog() {
+  if (memoryBusy || !memoryDialog) return;   // 防止重複送出
+  memoryBusy = true;
+  const btn = document.getElementById('memoryConfirm');
+  btn.disabled = true;
+  const d = memoryDialog;
+  adminFetch('/memory/' + encodeURIComponent(d.userId) + '/' + (d.mode === 'clear' ? 'clear' : 'restore'), 'POST').then(r => {
+    memoryBusy = false;
+    closeMemoryDialog();
+    let msg;
+    if (d.mode === 'clear') msg = r.cleared ? '已清空，舊對話已封存' : '這位客人目前沒有對話記憶';
+    else msg = r.merged ? '已復原，舊對話已接在新對話前面' : '已復原';
+    if (r.warning) msg += '（' + r.warning + '）';
+    showToast(msg, !!r.warning);
+    if (d.after) d.after();
+  }).catch(e => {
+    memoryBusy = false;
+    btn.disabled = false;
+    showToast(e.message, true);
+  });
 }
 
 // ── 圖文選單略過文字 ──────────────────────────────────────────

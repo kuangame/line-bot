@@ -157,7 +157,8 @@ def reset_history_state():
     """對話記憶回到「只存在記憶體」的乾淨狀態，不受執行環境的 HISTORY_DIR / volume 影響。"""
     main._history_dir = None
     for d in (main._history_mem, main._history_unsaved, main._history_locks, main._user_process_locks,
-              main._summary_mem, main._summary_running, main._summary_rerun, main._summary_threads):
+              main._summary_mem, main._summary_running, main._summary_rerun, main._summary_threads,
+              main._memory_epoch, main._archive_mem):
         d.clear()
     main._history_backed_up.clear()
     # 不由 AI 回覆名單與使用者索引：預設只存在記憶體，不沿用其他測試的暫存路徑

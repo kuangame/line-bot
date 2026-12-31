@@ -17,7 +17,7 @@ except ImportError:
 
 main = base.main
 CHANGELOG_FILE = base.REPO / "CHANGELOG.json"
-EXPECTED_VERSIONS = ["1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
+EXPECTED_VERSIONS = ["1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
 
 
 def _ver(v: str) -> tuple:
@@ -55,10 +55,11 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual(dates, sorted(dates, reverse=True))
 
     def test_latest_version(self):
-        self.assertEqual(self.entries[0]["version"], "1.8.0")
-        self.assertEqual(main.APP_VERSION, "1.8.0")
+        self.assertEqual(self.entries[0]["version"], "1.9.0")
+        self.assertEqual(main.APP_VERSION, "1.9.0")
         self.assertEqual(main.CHANGELOG, self.entries)
-        self.assertIn("真人處理重點", "".join(self.entries[0]["items"]))
+        self.assertIn("清空記憶", "".join(self.entries[0]["items"]))
+        self.assertIn("復原上一次清空", "".join(self.entries[0]["items"]))
 
     def test_no_customer_data(self):
         blob = CHANGELOG_FILE.read_text(encoding="utf-8")
@@ -109,7 +110,7 @@ class VersionEndpointTests(unittest.TestCase):
     def test_root(self):
         r = self.client().get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.8.0"})
+        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.9.0"})
 
     def test_admin_page_shows_changelog(self):
         r = self.client().get("/admin")
@@ -117,8 +118,8 @@ class VersionEndpointTests(unittest.TestCase):
         page = r.text
         self.assertNotIn("__APP_VERSION__", page)
         self.assertNotIn("__CHANGELOG_HTML__", page)
-        self.assertIn('<span class="app-version">v1.8.0</span>', page)      # 頁首
-        self.assertIn("新象園 LINE Bot v1.8.0</footer>", page)              # 頁尾
+        self.assertIn('<span class="app-version">v1.9.0</span>', page)      # 頁首
+        self.assertIn("新象園 LINE Bot v1.9.0</footer>", page)              # 頁尾
         tab = page.split('id="tab-versions"')[1].split("</footer>")[0]
         # 更新紀錄在最上方，設定備份歷史是下面獨立的區塊
         self.assertLess(tab.index("應用程式更新紀錄"), tab.index("設定備份歷史"))
