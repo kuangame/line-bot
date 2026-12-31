@@ -25,7 +25,8 @@ LOCAL_CONFIG = REPO / "config.json"
 # ── 匯入 main 前先清掉真實憑證，避免任何真實呼叫 ────────────────────
 for _k in list(os.environ):
     if _k.startswith("ANTHROPIC_") or _k in ("MINIMAX_KEY", "GITHUB_TOKEN", "LINE_TOKEN", "LINE_SECRET",
-                                             "ADMIN_PASSWORD", "ADMIN_USER_ID"):
+                                             "ADMIN_PASSWORD", "ADMIN_USER_ID",
+                                             "HUMAN_STATE_PATH", "RAILWAY_VOLUME_MOUNT_PATH"):
         del os.environ[_k]
 os.environ["ANTHROPIC_API_KEY"] = "test-fake-anthropic-key"
 os.environ["MINIMAX_KEY"] = "test-fake-minimax-key"

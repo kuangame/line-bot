@@ -4,7 +4,10 @@ import hmac
 import hashlib
 import base64
 import json
+import math
+import shutil
 import asyncio
+import tempfile
 import time
 import threading
 import requests
@@ -219,6 +222,7 @@ def upload_image_to_github(filename: str, content: bytes) -> str:
 async def on_startup():
     load_config()
     _log_config_state("[startup] 客服設定")
+    init_human_state()
     if ANTHROPIC_API_KEY:
         print(f"[llm] provider=anthropic model={ANTHROPIC_MODEL} fallback=minimax")
     else:
@@ -230,21 +234,181 @@ def require_auth(request: Request):
     if not ADMIN_PASSWORD or pw != ADMIN_PASSWORD:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+# ── 人工接管狀態持久化（Railway Volume） ─────────────────────────
+# 只寫到 volume 上的 JSON 檔，絕不寫進 repo 的 config.json 或 GitHub（repo 是公開的）。
+# 日誌只印路徑與筆數，不印檔案內容。
+HUMAN_STATE_FILENAME = "human_state.json"
+_human_state_path: str | None = None          # None = 不持久化，只存在記憶體
+_human_state_lock = threading.RLock()          # 保護 _human_mode / _takeover_users 的修改與寫檔順序
+
+def _resolve_human_state_path() -> tuple[str | None, str]:
+    """回傳 (路徑, 來源)；空字串視為未設定。"""
+    explicit = os.environ.get("HUMAN_STATE_PATH", "").strip()
+    if explicit:
+        return explicit, "HUMAN_STATE_PATH"
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if volume:
+        return os.path.join(volume, HUMAN_STATE_FILENAME), "RAILWAY_VOLUME_MOUNT_PATH"
+    return None, ""
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+def _parse_human_state(data) -> tuple[dict, dict, int]:
+    """驗證檔案內容，回傳 (human_mode, takeover_users, 略過筆數)；整體結構錯誤時丟 ValueError。"""
+    if not isinstance(data, dict):
+        raise ValueError("top-level is not an object")
+    hm_raw = data.get("human_mode", {})
+    tu_raw = data.get("takeover_users", {})
+    if not isinstance(hm_raw, dict) or not isinstance(tu_raw, dict):
+        raise ValueError("human_mode / takeover_users is not an object")
+
+    skipped = 0
+    human_mode: dict[str, float] = {}
+    for uid, started in hm_raw.items():
+        if uid and _is_number(started):
+            human_mode[uid] = float(started)
+        else:
+            skipped += 1
+
+    takeover: dict[str, dict] = {}
+    for uid, info in tu_raw.items():
+        if not uid or not isinstance(info, dict):
+            skipped += 1
+            continue
+        ts = info.get("timestamp")
+        takeover[uid] = {
+            "last_msg":     info["last_msg"] if isinstance(info.get("last_msg"), str) else "",
+            "timestamp":    float(ts) if _is_number(ts) else human_mode.get(uid, 0.0),
+            "display_name": info["display_name"] if isinstance(info.get("display_name"), str) else "",
+        }
+    # 接管中的用戶一定要有記錄，後台列表才看得到、才能解除
+    for uid, started in human_mode.items():
+        takeover.setdefault(uid, {"last_msg": "", "timestamp": started, "display_name": ""})
+    return human_mode, takeover, skipped
+
+def _backup_corrupt_file(path: str) -> str | None:
+    """損壞的檔案先複製一份備份（不刪除），回傳備份路徑。"""
+    base = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+    backup, n = base, 1
+    while os.path.exists(backup):
+        backup = f"{base}-{n}"
+        n += 1
+    try:
+        shutil.copy2(path, backup)
+        return backup
+    except Exception as e:
+        print(f"[human-state] 警告：無法備份損壞的檔案 ({type(e).__name__}: {e})")
+        return None
+
+def _atomic_write_json(path: str, data: dict):
+    """同目錄寫暫存檔 → fsync → os.replace；失敗時原檔不動。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)   # 只清掉自己寫到一半的暫存檔
+        except OSError:
+            pass
+        raise
+
+def _save_human_state() -> bool:
+    """把目前的接管狀態寫進檔案；失敗只記警告，記憶體狀態不變。"""
+    path = _human_state_path
+    if not path:
+        return False
+    with _human_state_lock:
+        data = {
+            "version":        1,
+            "human_mode":     dict(_human_mode),
+            "takeover_users": {uid: dict(info) for uid, info in _takeover_users.items()},
+        }
+        try:
+            _atomic_write_json(path, data)
+            return True
+        except Exception as e:
+            print(f"[human-state] 警告：寫入失敗，狀態仍保留在記憶體 ({type(e).__name__}: {e})")
+            return False
+
+def _load_human_state(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        print("[human-state] 檔案尚不存在，以空狀態啟動")
+        return
+    except Exception as e:
+        print(f"[human-state] 警告：無法讀取檔案，以空狀態啟動 ({type(e).__name__}: {e})")
+        return
+
+    try:
+        human_mode, takeover, skipped = _parse_human_state(json.loads(raw))
+    except Exception as e:
+        backup = _backup_corrupt_file(path)
+        where = f"，原檔已備份到 {backup}" if backup else ""
+        print(f"[human-state] 警告：檔案損壞，以空狀態啟動{where} ({type(e).__name__})")
+        return
+
+    with _human_state_lock:
+        _human_mode.clear()
+        _human_mode.update(human_mode)
+        _takeover_users.clear()
+        _takeover_users.update(takeover)
+    note = f" skipped={skipped}" if skipped else ""
+    print(f"[human-state] loaded active={len(human_mode)} records={len(takeover)}{note}")
+
+def init_human_state():
+    """startup 時呼叫：決定路徑並載入；任何錯誤都不讓程式崩潰。"""
+    global _human_state_path
+    path, source = _resolve_human_state_path()
+    if path and os.path.realpath(path) == os.path.realpath(LOCAL_CONFIG_PATH):
+        print("[human-state] 警告：路徑指向 repo 的 config.json，拒絕使用；persistence disabled")
+        path = None
+    _human_state_path = path
+    if not path:
+        print("[human-state] persistence disabled (HUMAN_STATE_PATH / RAILWAY_VOLUME_MOUNT_PATH 未設定)，接管狀態只存在記憶體")
+        return
+    print(f"[human-state] persistence enabled path={path} (from {source})")
+    try:
+        _load_human_state(path)
+    except Exception as e:
+        print(f"[human-state] 警告：載入失敗，以空狀態啟動 ({type(e).__name__})")
+
 # ── 人工模式 ──────────────────────────────────────────────────────
 def is_human_mode(user_id: str) -> bool:
     # 接管不會自動過期：只有後台「解除」或顧客傳送 /done 才會結束
     return user_id in _human_mode
 
 def enable_human_mode(user_id: str):
-    _human_mode[user_id] = time.time()
-    info = _recent_users.get(user_id, {"last_msg": "", "timestamp": time.time()}).copy()
-    info["display_name"] = fetch_display_name(user_id)
-    _takeover_users[user_id] = info
+    with _human_state_lock:
+        _human_mode[user_id] = time.time()
+    display_name = fetch_display_name(user_id)   # 可能打 LINE API，不放在 lock 裡
+    with _human_state_lock:
+        info = _recent_users.get(user_id, {"last_msg": "", "timestamp": time.time()}).copy()
+        info["display_name"] = display_name
+        _takeover_users[user_id] = info
+        _save_human_state()
     print(f"[human] {user_id} 進入人工模式")
 
 def disable_human_mode(user_id: str):
-    _human_mode.pop(user_id, None)
+    with _human_state_lock:
+        _human_mode.pop(user_id, None)
+        _save_human_state()
     print(f"[human] {user_id} 解除人工模式")
+
+def remove_takeover_record(user_id: str):
+    with _human_state_lock:
+        _human_mode.pop(user_id, None)
+        _takeover_users.pop(user_id, None)
+        _recent_users.pop(user_id, None)
+        _save_human_state()
 
 # ── Rate limit ────────────────────────────────────────────────────
 def is_rate_limited(user_id: str) -> bool:
@@ -629,8 +793,7 @@ def api_disable_human(user_id: str, request: Request):
 def api_remove_human(user_id: str, request: Request):
     require_auth(request)
     disable_human_mode(user_id)
-    _takeover_users.pop(user_id, None)
-    _recent_users.pop(user_id, None)
+    remove_takeover_record(user_id)
     return {"ok": True}
 
 @app.get("/admin/versions")
@@ -814,7 +977,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
       <span class="section-title">接管管理</span>
       <button class="btn-outline btn-sm" onclick="loadHumans()">重新整理</button>
     </div>
-    <p style="font-size:12px;color:#666;margin-bottom:16px">點「接管」後 AI 停止回覆，由你透過 LINE OA Manager 直接服務顧客。接管不會自動解除，直到點擊「解除」或顧客傳送 /done，AI 才會繼續回覆。</p>
+    <p style="font-size:12px;color:#666;margin-bottom:16px">點「接管」後 AI 停止回覆，由你透過 LINE OA Manager 直接服務顧客。接管不會自動解除，直到點擊「解除」或顧客傳送 /done，AI 才會繼續回覆。接管狀態保存在 Railway Volume，重新部署後仍會保留（未設定 Volume 時重啟會清空）。</p>
     <div id="humanList"></div>
   </div>
 
