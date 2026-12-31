@@ -17,6 +17,10 @@ app = FastAPI()
 LINE_SECRET    = os.environ.get("LINE_SECRET", "")
 LINE_TOKEN     = os.environ.get("LINE_TOKEN", "")
 MINIMAX_KEY    = os.environ.get("MINIMAX_KEY", "")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+ANTHROPIC_MODEL   = os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-6"
+ANTHROPIC_TIMEOUT    = 18.0   # 秒；留時間給 MiniMax 備援
+ANTHROPIC_MAX_TOKENS = 4096   # 含思考空間
 ADMIN_USER_IDS = [i.strip() for i in os.environ.get("ADMIN_USER_ID", "").split(",") if i.strip()]
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 GITHUB_TOKEN   = os.environ.get("GITHUB_TOKEN", "")
@@ -130,6 +134,10 @@ def upload_image_to_github(filename: str, content: bytes) -> str:
 @app.on_event("startup")
 async def on_startup():
     load_config()
+    if ANTHROPIC_API_KEY:
+        print(f"[llm] provider=anthropic model={ANTHROPIC_MODEL} fallback=minimax")
+    else:
+        print("[llm] provider=minimax")
 
 # ── Admin auth ────────────────────────────────────────────────────
 def require_auth(request: Request):
@@ -276,6 +284,46 @@ def ask_minimax(user_message: str) -> str:
         print("[minimax] exception:", e)
     return "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
 
+# ── Anthropic Claude ──────────────────────────────────────────────
+_anthropic_client = None
+
+def _get_anthropic_client():
+    global _anthropic_client
+    if _anthropic_client is None:
+        import anthropic  # 延遲匯入：沒有金鑰時不需要 SDK
+        _anthropic_client = anthropic.Anthropic(
+            api_key=ANTHROPIC_API_KEY,
+            timeout=ANTHROPIC_TIMEOUT,
+            max_retries=0,
+        )
+    return _anthropic_client
+
+def ask_claude(user_message: str) -> str:
+    """呼叫 Claude；任何失敗都 raise，由 ask_llm 改走 MiniMax。"""
+    response = _get_anthropic_client().messages.create(
+        model=ANTHROPIC_MODEL,
+        max_tokens=ANTHROPIC_MAX_TOKENS,
+        system=_config.get("restaurant_info", ""),
+        messages=[{"role": "user", "content": user_message}],
+    )
+    # 只取 text blocks，thinking 不回給客人
+    text = "".join(b.text for b in response.content if b.type == "text")
+    text = strip_markdown(text)
+    if not text:
+        raise ValueError(f"empty reply (stop_reason={response.stop_reason})")
+    return text
+
+def ask_llm(user_message: str) -> str:
+    if ANTHROPIC_API_KEY:
+        try:
+            reply = ask_claude(user_message)
+            print(f"[anthropic] reply ok model={ANTHROPIC_MODEL}")
+            return reply
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            print(f"[anthropic] failed type={type(e).__name__} status={status} → fallback minimax")
+    return ask_minimax(user_message)
+
 # ── Buffer ────────────────────────────────────────────────────────
 async def process_buffered(user_id: str):
     try:
@@ -300,7 +348,7 @@ async def process_buffered(user_id: str):
         reply_text_content = text_rule["text"]
     else:
         try:
-            reply_text_content = await asyncio.to_thread(ask_minimax, combined)
+            reply_text_content = await asyncio.to_thread(ask_llm, combined)
         except Exception as e:
             print(f"[error] {e}")
             await asyncio.to_thread(
