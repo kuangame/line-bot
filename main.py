@@ -458,7 +458,9 @@ async def on_startup():
     init_config()
     _log_config_state("[startup] 客服設定")
     init_human_state()
+    init_ai_muted()
     init_history()
+    init_user_index()   # 需要接管記錄、名單與對話記憶目錄，放最後
     if LINE_CHANNEL_ID:
         print("[line-auth] mode=channel-id 使用 LINE_CHANNEL_ID + LINE_SECRET 自動取得 stateless channel access token")
         if not LINE_SECRET:
@@ -1018,7 +1020,7 @@ def is_human_mode(user_id: str) -> bool:
 def enable_human_mode(user_id: str):
     with _human_state_lock:
         _human_mode[user_id] = time.time()
-    display_name = fetch_display_name(user_id)   # 可能打 LINE API，不放在 lock 裡
+    display_name = fetch_display_name(user_id) or _known_display_name(user_id)   # 可能打 LINE API，不放在 lock 裡
     with _human_state_lock:
         info = _recent_users.get(user_id, {"last_msg": "", "timestamp": time.time()}).copy()
         info["display_name"] = display_name
@@ -1039,6 +1041,474 @@ def remove_takeover_record(user_id: str):
         _takeover_users.pop(user_id, None)
         _recent_users.pop(user_id, None)
         _save_human_state()
+
+# ── 不由 AI 回覆名單（Railway Volume） ───────────────────────────
+# 名單內的使用者：AI、關鍵字、圖片、轉人工通知、限流警告都不回，/done 也解除不了，只能後台移除。
+# 訊息照樣記錄到對話歷史。名單只寫 volume 上的獨立 JSON 檔（另存一份 .bak 近期副本），
+# 絕不寫進 repo 的 config.json 或 GitHub；日誌只印路徑與筆數，不印 user ID、名稱或備註。
+AI_MUTED_FILENAME = "ai_muted.json"
+AI_MUTED_NOTE_MAX = 100
+AI_MUTED_NO_VOLUME_MSG = "尚未接上儲存空間（Railway Volume），名單只暫存在記憶體，重新啟動後會遺失"
+LINE_USER_ID_RE = re.compile(r"^U[0-9A-Za-z_-]{4,64}$")
+
+_ai_muted: dict[str, dict] = {}            # {user_id: {display_name, note, added_at}}
+_ai_muted_path: str | None = None          # None = 只存在記憶體
+_ai_muted_lock = threading.RLock()         # 保護 _ai_muted 的修改與寫檔順序
+_ai_muted_load_warning: str = ""           # 啟動時檔案損壞又無法恢復，後台要顯示
+_ai_send_locks: dict[str, threading.Lock] = {}   # 每位使用者的「送出鎖」：加入名單與送出回覆互斥
+_ai_send_locks_guard = threading.Lock()
+
+def _resolve_ai_muted_path() -> tuple[str | None, str]:
+    """回傳 (路徑, 來源)；空字串視為未設定。"""
+    explicit = os.environ.get("AI_MUTED_PATH", "").strip()
+    if explicit:
+        return explicit, "AI_MUTED_PATH"
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if volume:
+        return os.path.join(volume, AI_MUTED_FILENAME), "RAILWAY_VOLUME_MOUNT_PATH"
+    return None, ""
+
+def _unsafe_data_path(path: str) -> bool:
+    """顧客資料不能寫在 repo 裡（可能被 commit 到公開 repo）。"""
+    return (os.path.realpath(path) == os.path.realpath(LOCAL_CONFIG_PATH)
+            or _inside_git_repo(os.path.dirname(os.path.abspath(path))))
+
+def _parse_ai_muted(data) -> tuple[dict, int]:
+    """驗證檔案內容，回傳 (名單, 略過筆數)；整體結構錯誤時丟 ValueError。
+    單筆資料欄位壞掉時仍保留這位使用者（寧可多靜音，也不要突然被 AI 回覆）。"""
+    if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+        raise ValueError("users is not an object")
+    users, skipped = {}, 0
+    for uid, info in data["users"].items():
+        if not isinstance(uid, str) or not LINE_USER_ID_RE.match(uid):
+            skipped += 1
+            continue
+        info = info if isinstance(info, dict) else {}
+        added = info.get("added_at")
+        users[uid] = {
+            "display_name": info["display_name"] if isinstance(info.get("display_name"), str) else "",
+            "note":         info["note"] if isinstance(info.get("note"), str) else "",
+            "added_at":     float(added) if _is_number(added) else 0.0,
+        }
+    return users, skipped
+
+def _read_ai_muted_file(path: str) -> tuple[str, dict | None, int]:
+    """回傳 (狀態, 名單, 略過筆數)；狀態為 ok / missing / corrupt / error，不會 raise。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return "missing", None, 0
+    except Exception as e:
+        print(f"[ai-muted] 警告：無法讀取名單檔 ({type(e).__name__})")
+        return "error", None, 0
+    try:
+        users, skipped = _parse_ai_muted(json.loads(raw))
+    except Exception:
+        return "corrupt", None, 0
+    return "ok", users, skipped
+
+def _save_ai_muted() -> bool:
+    """寫入名單檔與 .bak 副本；失敗只記警告，記憶體名單不變（仍然靜音）。"""
+    path = _ai_muted_path
+    if not path:
+        return False
+    with _ai_muted_lock:
+        data = {"version": 1, "users": {uid: dict(info) for uid, info in _ai_muted.items()}}
+        try:
+            _atomic_write_json(path, data, indent=1)
+        except Exception as e:
+            print(f"[ai-muted] 警告：寫入失敗，名單仍保留在記憶體 ({type(e).__name__})")
+            return False
+        try:
+            _atomic_write_json(path + ".bak", data, indent=1)
+        except Exception as e:
+            print(f"[ai-muted] 警告：備份副本寫入失敗 ({type(e).__name__})")
+        return True
+
+def _apply_ai_muted(users: dict):
+    with _ai_muted_lock:
+        _ai_muted.clear()
+        _ai_muted.update(users)
+
+def _load_ai_muted(path: str):
+    global _ai_muted_load_warning
+    status, users, skipped = _read_ai_muted_file(path)
+    note = f" skipped={skipped}" if skipped else ""
+    if status == "ok":
+        _apply_ai_muted(users)
+        print(f"[ai-muted] loaded users={len(users)}{note}")
+        return
+    corrupt_backup = _backup_corrupt_file(path, tag="[ai-muted]") if status == "corrupt" else None
+    b_status, b_users, b_skipped = _read_ai_muted_file(path + ".bak")
+    if b_status == "ok":
+        _apply_ai_muted(b_users)
+        if status == "corrupt":
+            where = f"，損壞的原檔已備份到 {corrupt_backup}" if corrupt_backup else ""
+            print(f"[ai-muted] 警告：名單檔損壞，已從備份副本恢復 users={len(b_users)}{where}")
+            _save_ai_muted()   # 用恢復的內容重寫主檔
+        else:
+            print(f"[ai-muted] 主檔無法使用 ({status})，已從備份副本載入 users={len(b_users)}")
+        return
+    if status == "missing":
+        print("[ai-muted] 名單檔尚不存在，以空名單啟動")
+        return
+    where = f"，原檔已備份到 {corrupt_backup}" if corrupt_backup else ""
+    _ai_muted_load_warning = "名單檔損壞或無法讀取，且沒有可用的備份，目前名單是空的，請重新加入"
+    print(f"[ai-muted] 警告：名單檔{'損壞' if status == 'corrupt' else '無法讀取'}且備份副本無法使用 ({b_status})，"
+          f"以空名單啟動{where}")
+
+def init_ai_muted():
+    """startup 時呼叫：決定路徑並載入；任何錯誤都不讓程式崩潰。"""
+    global _ai_muted_path, _ai_muted_load_warning
+    _ai_muted_load_warning = ""
+    path, source = _resolve_ai_muted_path()
+    if path and _unsafe_data_path(path):
+        print("[ai-muted] 警告：路徑位於 git repo 內，拒絕使用（避免顧客資料被 commit）；改為只存在記憶體")
+        path = None
+    _ai_muted_path = path
+    if not path:
+        print("[ai-muted] persistence disabled (AI_MUTED_PATH / RAILWAY_VOLUME_MOUNT_PATH 未設定)，"
+              "不由 AI 回覆名單只存在記憶體，重新啟動後會遺失")
+        return
+    print(f"[ai-muted] persistence enabled path={path} (from {source})")
+    try:
+        _load_ai_muted(path)
+    except Exception as e:
+        _ai_muted_load_warning = "名單載入失敗，目前名單是空的，請重新加入"
+        print(f"[ai-muted] 警告：載入失敗，以空名單啟動 ({type(e).__name__})")
+
+def ai_muted_storage_warning() -> str:
+    return "；".join(w for w in (_ai_muted_load_warning, "" if _ai_muted_path else AI_MUTED_NO_VOLUME_MSG) if w)
+
+def is_ai_muted(user_id: str) -> bool:
+    return user_id in _ai_muted
+
+def _ai_send_lock(user_id: str) -> threading.Lock:
+    with _ai_send_locks_guard:
+        return _ai_send_locks.setdefault(user_id, threading.Lock())
+
+def _known_display_name(user_id: str) -> str:
+    """只看已知資料（快取、接管記錄、使用者索引），不呼叫 LINE API。"""
+    return (_user_profiles.get(user_id) or _takeover_users.get(user_id, {}).get("display_name")
+            or _user_index.get(user_id, {}).get("display_name") or "")
+
+def add_ai_muted(user_id: str, note: str = "") -> dict:
+    """加入名單（已在名單時只更新備註）。先靜音再取名稱，取名稱失敗也照樣加入。
+    拿著這位使用者的送出鎖：函式返回後，不會再有進行中的回覆或通知送出。"""
+    with _ai_send_lock(user_id):
+        with _ai_muted_lock:
+            entry = _ai_muted.get(user_id)
+            created = entry is None
+            if created:
+                entry = {"display_name": _known_display_name(user_id), "note": note, "added_at": time.time()}
+            elif note:
+                entry = {**entry, "note": note}
+            _ai_muted[user_id] = entry
+            saved = _save_ai_muted()
+    name = fetch_display_name(user_id)   # 有快取就不打 LINE API；失敗回空字串
+    with _ai_muted_lock:
+        entry = _ai_muted.get(user_id)
+        if entry is not None and name and entry["display_name"] != name:
+            entry = _ai_muted[user_id] = {**entry, "display_name": name}
+            saved = _save_ai_muted()
+    print(f"[ai-muted] {'added' if created else 'updated'} total={len(_ai_muted)} saved={saved}")
+    # 這次 LINE 查詢失敗、但已知名稱（例如先前從清單補齊過）時，也算有名稱
+    return {"user": {"user_id": user_id, **(entry or {})}, "created": created,
+            "name_fetched": bool(name or (entry or {}).get("display_name")), "saved": saved}
+
+def remove_ai_muted(user_id: str) -> tuple[bool, bool]:
+    """移除，回傳 (是否原本在名單, 是否寫檔成功)；人工接管狀態不動。"""
+    with _ai_muted_lock:
+        removed = _ai_muted.pop(user_id, None) is not None
+        saved = _save_ai_muted() if removed else bool(_ai_muted_path)
+    print(f"[ai-muted] removed={removed} total={len(_ai_muted)} saved={saved}")
+    return removed, saved
+
+def list_ai_muted() -> list[dict]:
+    with _ai_muted_lock:
+        items = [{"user_id": uid, **info} for uid, info in _ai_muted.items()]
+    return sorted(items, key=lambda u: -u["added_at"])
+
+def _deliver_unless_muted(user_id: str, record: tuple[str, str] | None, send, *args) -> bool:
+    """送出前在送出鎖內最後檢查一次名單；被加入名單就不記錄助理回覆、不送出。"""
+    with _ai_send_lock(user_id):
+        if is_ai_muted(user_id):
+            print("[ai-muted] 回覆準備期間已加入名單，取消送出")
+            return False
+        if record:
+            append_history(user_id, "assistant", record[0], source=record[1])
+        send(*args)
+        return True
+
+def _handoff_unless_muted(user_id: str) -> bool:
+    with _ai_send_lock(user_id):
+        if is_ai_muted(user_id):
+            print("[ai-muted] 已加入名單，略過轉人工與通知")
+            return False
+        enable_human_mode(user_id)
+        return True
+
+def _notify_admin_unless_muted(user_id: str, admin_id: str, msg: str):
+    with _ai_send_lock(user_id):
+        if is_ai_muted(user_id):
+            return
+        push_text(admin_id, msg)
+
+# ── 使用者索引（後台選擇清單用；Railway Volume） ─────────────────
+# 歷史檔名是 user_id 的 sha256、內容沒有 user_id，重新部署後無法從歷史反推使用者，
+# 所以另外保存 {user_id: 名稱、最後訊息摘要、時間}。舊歷史檔只讀不改。
+USER_INDEX_FILENAME = "user_index.json"
+USER_INDEX_MSG_CHARS = 60
+CANDIDATES_LIMIT = 200
+
+_user_index: dict[str, dict] = {}          # {user_id: {display_name, last_msg, timestamp}}
+_user_index_path: str | None = None
+_user_index_lock = threading.RLock()
+
+def _resolve_user_index_path() -> tuple[str | None, str]:
+    explicit = os.environ.get("USER_INDEX_PATH", "").strip()
+    if explicit:
+        return explicit, "USER_INDEX_PATH"
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if volume:
+        return os.path.join(volume, USER_INDEX_FILENAME), "RAILWAY_VOLUME_MOUNT_PATH"
+    return None, ""
+
+def _save_user_index() -> bool:
+    path = _user_index_path
+    if not path:
+        return False
+    with _user_index_lock:
+        data = {"version": 1, "users": {uid: dict(info) for uid, info in _user_index.items()}}
+        try:
+            _atomic_write_json(path, data)
+            return True
+        except Exception as e:
+            print(f"[user-index] 警告：寫入失敗 ({type(e).__name__})")
+            return False
+
+def _load_user_index(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        print("[user-index] 檔案尚不存在，以空索引啟動")
+        return
+    except Exception as e:
+        print(f"[user-index] 警告：無法讀取檔案，以空索引啟動 ({type(e).__name__})")
+        return
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+            raise ValueError("users is not an object")
+    except Exception as e:
+        backup = _backup_corrupt_file(path, tag="[user-index]")
+        where = f"，原檔已備份到 {backup}" if backup else ""
+        print(f"[user-index] 警告：檔案損壞，以空索引啟動{where} ({type(e).__name__})")
+        return
+    users = {}
+    for uid, info in data["users"].items():
+        if isinstance(uid, str) and LINE_USER_ID_RE.match(uid) and isinstance(info, dict):
+            ts = info.get("timestamp")
+            users[uid] = {
+                "display_name": info["display_name"] if isinstance(info.get("display_name"), str) else "",
+                "last_msg":     info["last_msg"] if isinstance(info.get("last_msg"), str) else "",
+                "timestamp":    float(ts) if _is_number(ts) else 0.0,
+            }
+    with _user_index_lock:
+        _user_index.clear()
+        _user_index.update(users)
+    print(f"[user-index] loaded users={len(users)}")
+
+def _history_last_message(path: str) -> tuple[str, float] | None:
+    """只讀取舊歷史檔，找最後一則顧客訊息；不備份、不修改檔案。"""
+    try:
+        with open(path, "rb") as f:
+            lines = f.read().split(b"\n")
+    except Exception:
+        return None
+    last_ts = None
+    for line in reversed(lines):
+        try:
+            r = json.loads(line.decode("utf-8"))
+        except Exception:
+            continue
+        if _valid_record(r):
+            last_ts = r["timestamp"] if last_ts is None else last_ts
+            if r["role"] == "user":
+                return r["content"][:USER_INDEX_MSG_CHARS], last_ts
+    return ("", last_ts) if last_ts is not None else None
+
+def _backfill_user_index() -> int:
+    """用已知的 user_id（接管記錄、名單、最近使用者）對應舊的歷史檔，補進索引。"""
+    known = set(_takeover_users) | set(_ai_muted) | set(_recent_users)
+    added = 0
+    for uid in known:
+        if uid in _user_index or not LINE_USER_ID_RE.match(uid):
+            continue
+        info = _takeover_users.get(uid) or _recent_users.get(uid) or {}
+        entry = {"display_name": _known_display_name(uid) or _ai_muted.get(uid, {}).get("display_name", ""),
+                 "last_msg": info.get("last_msg", "") or "", "timestamp": float(info.get("timestamp") or 0.0)}
+        if _history_dir:
+            last = _history_last_message(_history_file(uid))
+            if last:
+                if last[0]:
+                    entry["last_msg"] = last[0]
+                entry["timestamp"] = max(entry["timestamp"], last[1])
+        with _user_index_lock:
+            _user_index.setdefault(uid, entry)
+        added += 1
+    if added:
+        _save_user_index()
+    return added
+
+def init_user_index():
+    """startup 時呼叫（在接管狀態、名單、對話記憶之後）；任何錯誤都不讓程式崩潰。"""
+    global _user_index_path
+    path, source = _resolve_user_index_path()
+    if path and _unsafe_data_path(path):
+        print("[user-index] 警告：路徑位於 git repo 內，拒絕使用；改為只存在記憶體")
+        path = None
+    _user_index_path = path
+    if not path:
+        print("[user-index] persistence disabled (USER_INDEX_PATH / RAILWAY_VOLUME_MOUNT_PATH 未設定)，"
+              "使用者索引只存在記憶體")
+    else:
+        print(f"[user-index] persistence enabled path={path} (from {source})")
+        try:
+            _load_user_index(path)
+        except Exception as e:
+            print(f"[user-index] 警告：載入失敗，以空索引啟動 ({type(e).__name__})")
+    try:
+        added = _backfill_user_index()
+        if added:
+            print(f"[user-index] 已從接管記錄 / 名單對應舊對話 users={added}")
+    except Exception as e:
+        print(f"[user-index] 警告：對應舊對話失敗 ({type(e).__name__})")
+
+def record_user_activity(user_id: str, user_msg: str):
+    """每則訊息更新索引（名稱用已知資料，不打 LINE API）；寫檔失敗不影響回覆。"""
+    if not LINE_USER_ID_RE.match(user_id):
+        return
+    with _user_index_lock:
+        prev = _user_index.get(user_id, {})
+        _user_index[user_id] = {"display_name": prev.get("display_name") or _known_display_name(user_id),
+                                "last_msg": user_msg[:USER_INDEX_MSG_CHARS], "timestamp": time.time()}
+        _save_user_index()
+
+def remember_display_name(user_id: str, name: str):
+    """把取得的名稱存進索引；索引還沒有、但在最近使用者 / 接管記錄裡的人也一併建立。"""
+    if not name or not LINE_USER_ID_RE.match(user_id):
+        return
+    with _user_index_lock:
+        entry = _user_index.get(user_id)
+        if entry is None:
+            info = _recent_users.get(user_id) or _takeover_users.get(user_id)
+            if not info:
+                return
+            entry = {"display_name": "", "last_msg": (info.get("last_msg") or "")[:USER_INDEX_MSG_CHARS],
+                     "timestamp": float(info.get("timestamp") or 0.0)}
+        if entry.get("display_name") != name:
+            _user_index[user_id] = {**entry, "display_name": name}
+            _save_user_index()
+
+def _count_unmapped_history(mapped: set[str]) -> int:
+    if not _history_dir:
+        return 0
+    try:
+        names = [n for n in os.listdir(_history_dir) if n.endswith(".jsonl")]
+    except Exception:
+        return 0
+    hashes = {hashlib.sha256(uid.encode("utf-8")).hexdigest() + ".jsonl" for uid in mapped}
+    return sum(1 for n in names if n not in hashes)
+
+def list_user_candidates(limit: int = CANDIDATES_LIMIT) -> dict:
+    """後台選擇清單：索引 + 最近使用者 + 接管記錄；只用已知資料，不呼叫 LINE API。"""
+    merged: dict[str, dict] = {}
+    with _user_index_lock:
+        for uid, info in _user_index.items():
+            merged[uid] = dict(info)
+    for source in (dict(_recent_users), dict(_takeover_users)):
+        for uid, info in source.items():
+            entry = merged.setdefault(uid, {"display_name": "", "last_msg": "", "timestamp": 0.0})
+            ts = info.get("timestamp") or 0.0
+            if ts > entry["timestamp"]:
+                entry["timestamp"] = ts
+                entry["last_msg"] = info.get("last_msg", "") or entry["last_msg"]
+    users = [{"user_id": uid, "display_name": info.get("display_name") or _known_display_name(uid),
+              "last_msg": info.get("last_msg", ""), "timestamp": info.get("timestamp", 0.0),
+              "muted": is_ai_muted(uid), "human_mode": is_human_mode(uid)}
+             for uid, info in merged.items()]
+    users.sort(key=lambda u: -u["timestamp"])
+    return {"users": users[:limit], "total": len(users),
+            "unmapped_history": _count_unmapped_history(set(merged))}
+
+# ── 選擇清單補齊名稱（背景查 LINE 顯示名稱） ─────────────────────
+# 開啟選擇清單時，對還沒有名稱的人在背景查 LINE profile 並存進索引。
+# 每輪最多查 NAME_FILL_BATCH 位、NAME_FILL_WORKERS 條並行、總時間 NAME_FILL_BUDGET 秒；
+# 同時只跑一輪。查不到的人 NAME_FAIL_COOLDOWN 秒內不再自動查（後台手動加入名單時仍會查）。
+# 全在獨立執行緒，不佔用 webhook 的事件迴圈。
+NAME_FILL_BATCH = 20
+NAME_FILL_WORKERS = 4
+NAME_FILL_BUDGET = 8.0
+NAME_FILL_WAIT = 1.5          # 清單 API 最多等背景補齊幾秒，之後先回傳、前端稍後重新整理
+NAME_FAIL_COOLDOWN = 600.0
+
+_name_fail_until: dict[str, float] = {}    # {user_id: 冷卻到期時間}
+_name_fill_thread: threading.Thread | None = None
+_name_fill_guard = threading.Lock()
+
+def _names_to_fill(users: list[dict]) -> list[str]:
+    now = time.time()
+    out = []
+    for u in users:
+        uid = u["user_id"]
+        if u.get("display_name") or uid in _user_profiles or _name_fail_until.get(uid, 0.0) > now:
+            continue
+        out.append(uid)
+        if len(out) >= NAME_FILL_BATCH:
+            break
+    return out
+
+def _fill_names_worker(uids: list[str]):
+    deadline = time.monotonic() + NAME_FILL_BUDGET
+    queue = iter(uids)
+    queue_lock = threading.Lock()
+
+    def run():
+        while time.monotonic() < deadline:   # 超過時間的留到下次開清單
+            with queue_lock:
+                uid = next(queue, None)
+            if uid is None:
+                return
+            try:
+                fetch_display_name(uid)
+            except Exception as e:
+                print(f"[profile] 補齊名稱失敗 ({type(e).__name__})")
+
+    workers = [threading.Thread(target=run, daemon=True) for _ in range(min(NAME_FILL_WORKERS, len(uids)))]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+
+def start_name_fill(users: list[dict]) -> threading.Thread | None:
+    """有需要補名稱的人就啟動背景補齊（已有一輪在跑就回傳那一輪）；不需要時回傳 None。"""
+    global _name_fill_thread
+    with _name_fill_guard:
+        if _name_fill_thread is not None and _name_fill_thread.is_alive():
+            return _name_fill_thread
+        uids = _names_to_fill(users)
+        if not uids:
+            return None
+        _name_fill_thread = threading.Thread(target=_fill_names_worker, args=(uids,), daemon=True)
+        _name_fill_thread.start()
+        return _name_fill_thread
+
+def name_fill_running() -> bool:
+    t = _name_fill_thread
+    return t is not None and t.is_alive()
 
 # ── Rate limit ────────────────────────────────────────────────────
 def is_rate_limited(user_id: str) -> bool:
@@ -1140,9 +1610,12 @@ def fetch_display_name(user_id: str) -> str:
         if r is not None and r.status_code == 200:
             name = r.json().get("displayName", "")
             _user_profiles[user_id] = name
+            _name_fail_until.pop(user_id, None)
+            remember_display_name(user_id, name)
             return name
     except Exception as e:
-        print(f"[profile] {e}")
+        print(f"[profile] 取得顧客名稱失敗 ({type(e).__name__})")   # 例外訊息可能含 user ID，不印
+    _name_fail_until[user_id] = time.time() + NAME_FAIL_COOLDOWN   # 選擇清單短時間內不再自動查
     return ""
 
 def reply_messages(reply_token: str, messages: list):
@@ -1371,6 +1844,10 @@ async def process_buffered(user_id: str):
         await _reply_buffered(user_id, "\n".join(messages), reply_token)
 
 async def _reply_buffered(user_id: str, combined: str, reply_token: str):
+    if is_ai_muted(user_id):
+        # 等待合併期間被加入不由 AI 回覆名單：只記錄，不回覆、不轉人工
+        await asyncio.to_thread(append_history, user_id, "user", combined, muted=True)
+        return
     if is_human_mode(user_id):
         # 等待合併期間進入人工接管：只記錄顧客訊息，不回覆
         await asyncio.to_thread(append_history, user_id, "user", combined, human_mode=True)
@@ -1394,23 +1871,20 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
         except Exception as e:
             print(f"[error] {e}")
             error_reply = "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
-            await asyncio.to_thread(append_history, user_id, "assistant", error_reply, source="error")
-            await asyncio.to_thread(reply_text, reply_token, error_reply)
+            await asyncio.to_thread(_deliver_unless_muted, user_id, (error_reply, "error"),
+                                    reply_text, reply_token, error_reply)
             schedule_summary(user_id)
             return
 
         HANDOFF_PHRASES = ["幫您轉交給專人", "轉交給專人處理"]
         if any(p in reply_text_content for p in HANDOFF_PHRASES):
             source = "handoff"
-            enable_human_mode(user_id)
-            if ADMIN_USER_IDS:
+            # AI 產生回覆期間可能被加入名單：轉人工與通知前再檢查一次
+            if await asyncio.to_thread(_handoff_unless_muted, user_id) and ADMIN_USER_IDS:
                 name = fetch_display_name(user_id) or "顧客"
                 msg = f"⚠️ {name} 需要真人服務\n\n最後訊息：{combined[:80]}\n\n請至後台處理：\nhttps://web-production-5c2ea.up.railway.app/admin"
                 for admin_id in ADMIN_USER_IDS:
-                    asyncio.create_task(asyncio.to_thread(push_text, admin_id, msg))
-
-    # 送出前先記錄，LINE 回覆失敗也保留
-    await asyncio.to_thread(append_history, user_id, "assistant", reply_text_content, source=source)
+                    asyncio.create_task(asyncio.to_thread(_notify_admin_unless_muted, user_id, admin_id, msg))
 
     # 圖片：掃描 AI/關鍵字的回覆文字，自動附上提到的包廂/圖片
     image_urls = find_images_in_text(reply_text_content)
@@ -1420,7 +1894,9 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     for url in image_urls:
         line_msgs.append({"type": "image", "originalContentUrl": url, "previewImageUrl": url})
 
-    await asyncio.to_thread(reply_messages, reply_token, line_msgs[:5])
+    # 送出前先記錄（LINE 回覆失敗也保留）；這段期間被加入名單就不記錄也不送出
+    await asyncio.to_thread(_deliver_unless_muted, user_id, (reply_text_content, source),
+                            reply_messages, reply_token, line_msgs[:5])
     # 回覆送出後才在背景更新摘要，不延遲回覆
     schedule_summary(user_id)
 
@@ -1443,6 +1919,15 @@ async def webhook(request: Request):
         reply_token = event["replyToken"]
 
         _recent_users[user_id] = {"last_msg": user_msg[:60], "timestamp": time.time()}
+        await asyncio.to_thread(record_user_activity, user_id, user_msg)
+
+        if is_ai_muted(user_id):
+            # 不由 AI 回覆名單：不限流警告、不回覆、/done 無效，只記錄訊息；/myid 照常回覆
+            if user_msg == "/myid":
+                await asyncio.to_thread(reply_text, reply_token, f"你的 LINE User ID：\n{user_id}")
+            else:
+                await asyncio.to_thread(append_history, user_id, "user", user_msg, muted=True)
+            continue
 
         if is_rate_limited(user_id):
             if user_id not in _rate_warned:
@@ -1541,6 +2026,7 @@ def api_list_humans(request: Request):
             "last_msg":     info["last_msg"],
             "timestamp":    info["timestamp"],
             "human_mode":   is_human_mode(uid),
+            "ai_muted":     is_ai_muted(uid),
         }
         for uid, info in sorted(_takeover_users.items(), key=lambda x: -x[1]["timestamp"])
     ]
@@ -1563,6 +2049,56 @@ def api_remove_human(user_id: str, request: Request):
     disable_human_mode(user_id)
     remove_takeover_record(user_id)
     return {"ok": True}
+
+# ── 不由 AI 回覆名單 API ─────────────────────────────────────────
+def _bad_request(error: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+@app.get("/admin/ai-muted")
+def api_list_ai_muted(request: Request):
+    require_auth(request)
+    return {"persistent": bool(_ai_muted_path), "warning": ai_muted_storage_warning(), "users": list_ai_muted()}
+
+@app.get("/admin/ai-muted/candidates")
+async def api_ai_muted_candidates(request: Request):
+    """選擇清單：缺名稱的人在背景分批查 LINE（有數量、時間上限與失敗冷卻），
+    最多等 NAME_FILL_WAIT 秒；還沒補完就回 names_pending，前端稍後重新整理。"""
+    require_auth(request)
+    data = await asyncio.to_thread(list_user_candidates)
+    fill = start_name_fill(data["users"])
+    if fill is not None:
+        await asyncio.to_thread(fill.join, NAME_FILL_WAIT)
+        data = await asyncio.to_thread(list_user_candidates)
+    data["names_pending"] = name_fill_running() or bool(_names_to_fill(data["users"]))
+    return data
+
+@app.post("/admin/ai-muted")
+async def api_add_ai_muted(request: Request):
+    require_auth(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return _bad_request("格式不正確")
+    user_id, note = body.get("user_id", ""), body.get("note", "")
+    if not isinstance(user_id, str) or not LINE_USER_ID_RE.match(user_id.strip()):
+        return _bad_request("LINE User ID 格式不正確（應為 U 開頭，可請顧客傳 /myid 取得）")
+    if note is None:
+        note = ""
+    if not isinstance(note, str) or len(note.strip()) > AI_MUTED_NOTE_MAX:
+        return _bad_request(f"備註最多 {AI_MUTED_NOTE_MAX} 個字")
+    result = await asyncio.to_thread(add_ai_muted, user_id.strip(), note.strip())
+    return {"ok": True, **result, "warning": ai_muted_storage_warning()}
+
+@app.delete("/admin/ai-muted/{user_id}")
+def api_remove_ai_muted(user_id: str, request: Request):
+    require_auth(request)
+    if not LINE_USER_ID_RE.match(user_id):
+        return _bad_request("LINE User ID 格式不正確")
+    removed, saved = remove_ai_muted(user_id)
+    return {"ok": True, "removed": removed, "saved": saved, "human_mode": is_human_mode(user_id),
+            "warning": ai_muted_storage_warning()}
 
 @app.get("/admin/versions")
 def api_list_versions(request: Request):
@@ -1669,6 +2205,11 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 .acc-arrow { color: #666; font-size: 11px; margin-left: 8px; }
 .acc-body { display: none; padding: 0 16px 14px; }
 .acc-body.open { display: block; }
+.warn-box { background: #3a2a10; border: 1px solid #f59e0b; color: #fbbf24; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+.user-name { font-size: 14px; color: #fff; font-weight: 600; margin-bottom: 2px; word-break: break-all; }
+.user-id { font-size: 11px; color: #666; font-family: 'Courier New', monospace; word-break: break-all; }
+.user-msg { font-size: 12px; color: #777; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.user-meta { font-size: 12px; color: #888; margin-bottom: 2px; }
 @media (max-width: 600px) {
   .login-box { width: calc(100% - 32px); }
   header { padding: 12px 14px; }
@@ -1707,6 +2248,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <div class="tab active" onclick="switchTab('keywords')">關鍵字回覆</div>
     <div class="tab" onclick="switchTab('info')">餐廳資料</div>
     <div class="tab" onclick="switchTab('humans')">接管管理</div>
+    <div class="tab" onclick="switchTab('muted')">不由 AI 回覆</div>
     <div class="tab" onclick="switchTab('versions')">版本記錄</div>
   </div>
 
@@ -1742,6 +2284,31 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     </div>
     <p style="font-size:12px;color:#666;margin-bottom:16px">點「接管」後 AI 停止回覆，由你透過 LINE OA Manager 直接服務顧客。接管不會自動解除，直到點擊「解除」或顧客傳送 /done，AI 才會繼續回覆。接管狀態保存在 Railway Volume，重新部署後仍會保留（未設定 Volume 時重啟會清空）。</p>
     <div id="humanList"></div>
+  </div>
+
+  <div id="tab-muted" class="container hidden">
+    <div class="section-header">
+      <span class="section-title">不由 AI 回覆名單</span>
+      <button class="btn-outline btn-sm" onclick="loadMuted()">重新整理</button>
+    </div>
+    <p style="font-size:12px;color:#666;margin-bottom:12px">名單內的顧客傳訊息時，AI 完全不回覆，也不會送關鍵字回覆、圖片或轉人工通知；訊息仍會記錄在對話歷史。顧客傳 /done 無法解除，只有在這裡按「移除」才會恢復 AI 回覆。</p>
+    <div id="mutedStorageWarn" class="warn-box hidden"></div>
+    <div class="card">
+      <label for="mutedUid">LINE User ID</label>
+      <input type="text" id="mutedUid" autocomplete="off" placeholder="U 開頭的 User ID（顧客傳 /myid 可取得）" />
+      <label for="mutedNote">備註（選填）</label>
+      <input type="text" id="mutedNote" maxlength="100" placeholder="例如：熟客／廠商／員工" />
+      <button class="btn-green btn-full" id="mutedAddBtn" onclick="addMutedFromForm()">加入名單</button>
+    </div>
+    <div id="mutedList"></div>
+
+    <div class="section-header" style="margin-top:28px">
+      <span class="section-title">從最近使用者選擇</span>
+      <button class="btn-outline btn-sm" onclick="loadMutedCandidates()">重新整理</button>
+    </div>
+    <p style="font-size:12px;color:#666;margin-bottom:12px">最近傳過訊息或有對話記錄的顧客，最新的在最上面。</p>
+    <input type="text" id="mutedFilter" placeholder="搜尋名稱、訊息或 User ID" oninput="renderMutedCandidates()" />
+    <div id="mutedCandidates"></div>
   </div>
 
   <div id="tab-versions" class="container hidden">
@@ -1829,65 +2396,193 @@ function doLogout() {
 
 // ── Tabs ──────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['keywords','info','humans','versions'];
+  const names = ['keywords','info','humans','muted','versions'];
   document.querySelectorAll('.tab').forEach((el, i) => el.classList.toggle('active', names[i] === name));
-  ['keywords','info','humans','versions'].forEach(n =>
+  names.forEach(n =>
     document.getElementById('tab-' + n).classList.toggle('hidden', n !== name)
   );
   if (name === 'humans') loadHumans();
+  if (name === 'muted') { loadMuted(); loadMutedCandidates(); }
   if (name === 'versions') loadVersions();
+}
+
+// ── Safe DOM ──────────────────────────────────────────────────
+// 顧客名稱、訊息、備註一律用 textContent（append 字串）放進畫面，不經過 innerHTML
+function h(tag, props, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === 'style') e.style.cssText = v;
+    else if (k === 'className') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of children) {
+    if (c === null || c === undefined || c === false) continue;
+    e.append(c instanceof Node ? c : String(c));
+  }
+  return e;
+}
+
+function emptyBox(text) { return h('div', { className: 'empty' }, text); }
+
+function adminFetch(path, method = 'GET', body = null) {
+  const headers = { 'X-Admin-Password': pw };
+  if (body) headers['Content-Type'] = 'application/json';
+  return fetch('/admin' + path, { method, headers, body: body ? JSON.stringify(body) : null })
+    .then(r => r.json().catch(() => ({})).then(data => {
+      if (!r.ok) throw new Error((data && data.error) || (r.status === 401 ? '密碼錯誤或已登出' : '操作失敗'));
+      return data;
+    }));
 }
 
 // ── Humans ────────────────────────────────────────────────────
 function loadHumans() {
-  fetch('/admin/humans', { headers: { 'X-Admin-Password': pw } })
-    .then(r => r.json()).then(renderHumans);
+  adminFetch('/humans').then(renderHumans).catch(e => showToast(e.message, true));
 }
 
 function renderHumans(list) {
   const el = document.getElementById('humanList');
-  if (!list.length) { el.innerHTML = '<div class="empty">目前沒有接管記錄</div>'; return; }
-  el.innerHTML = list.map(u => `
-    <div class="card">
-      <div class="card-header">
-        <div style="flex:1">
-          <div style="font-size:12px;color:#888;margin-bottom:2px">${fmtAgo(u.timestamp)}</div>
-          ${u.display_name ? `<div style="font-size:14px;color:#fff;font-weight:600;margin-bottom:2px">${u.display_name}</div>` : ''}
-          <div style="font-size:12px;color:#777;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px">${u.last_msg}</div>
-        </div>
-        <div class="row" style="align-items:center;gap:6px">
-          ${u.human_mode
-            ? `<span style="color:#f59e0b;font-size:12px">人工中</span>
-               <button class="btn-green btn-sm" onclick="setHuman('${u.user_id}',false)">解除</button>`
-            : `<span style="color:#4ade80;font-size:12px">已解除</span>
-               <button class="btn-outline btn-sm" onclick="setHuman('${u.user_id}',true)">接管</button>`
-          }
-          <button class="btn-red btn-sm" onclick="removeHuman('${u.user_id}')">刪除</button>
-        </div>
-      </div>
-    </div>
-  `).join('');
+  el.replaceChildren();
+  if (!list.length) { el.append(emptyBox('目前沒有接管記錄')); return; }
+  for (const u of list) {
+    const actions = h('div', { className: 'row', style: 'align-items:center;gap:6px;flex-wrap:wrap' });
+    if (u.human_mode) {
+      actions.append(h('span', { style: 'color:#f59e0b;font-size:12px' }, '人工中'),
+                     h('button', { className: 'btn-green btn-sm', onclick: () => setHuman(u.user_id, false) }, '解除'));
+    } else {
+      actions.append(h('span', { style: 'color:#4ade80;font-size:12px' }, '已解除'),
+                     h('button', { className: 'btn-outline btn-sm', onclick: () => setHuman(u.user_id, true) }, '接管'));
+    }
+    actions.append(u.ai_muted
+      ? h('span', { style: 'color:#f59e0b;font-size:12px' }, '不回覆名單中')
+      : h('button', { className: 'btn-outline btn-sm', 'data-action': 'mute',
+                      onclick: () => addMuted(u.user_id, '', loadHumans) }, '加入不回覆名單'));
+    actions.append(h('button', { className: 'btn-red btn-sm', onclick: () => removeHuman(u.user_id) }, '刪除'));
+    el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
+      h('div', { style: 'flex:1;min-width:0' },
+        h('div', { className: 'user-meta' }, fmtAgo(u.timestamp)),
+        u.display_name ? h('div', { className: 'user-name' }, u.display_name) : null,
+        h('div', { className: 'user-msg' }, u.last_msg || '')),
+      actions)));
+  }
 }
 
 function setHuman(userId, enable) {
-  fetch('/admin/humans/' + userId, {
-    method: enable ? 'POST' : 'DELETE',
-    headers: { 'X-Admin-Password': pw }
-  }).then(r => r.json()).then(() => {
+  adminFetch('/humans/' + encodeURIComponent(userId), enable ? 'POST' : 'DELETE').then(() => {
     showToast(enable ? '已接管，AI 暫停回覆' : '已解除，AI 恢復回覆');
     loadHumans();
-  });
+  }).catch(e => showToast(e.message, true));
 }
 
 function removeHuman(userId) {
   if (!confirm('確定刪除這筆接管記錄？')) return;
-  fetch('/admin/humans/' + userId + '/remove', {
-    method: 'DELETE',
-    headers: { 'X-Admin-Password': pw }
-  }).then(r => r.json()).then(() => {
+  adminFetch('/humans/' + encodeURIComponent(userId) + '/remove', 'DELETE').then(() => {
     showToast('已刪除');
     loadHumans();
-  });
+  }).catch(e => showToast(e.message, true));
+}
+
+// ── 不由 AI 回覆名單 ──────────────────────────────────────────
+let mutedCandidates = [];
+
+function loadMuted() {
+  adminFetch('/ai-muted').then(renderMuted).catch(e => showToast(e.message, true));
+}
+
+function renderMuted(data) {
+  const warn = document.getElementById('mutedStorageWarn');
+  warn.textContent = data.warning || '';
+  warn.classList.toggle('hidden', !data.warning);
+  const el = document.getElementById('mutedList');
+  el.replaceChildren();
+  if (!data.users.length) { el.append(emptyBox('名單是空的')); return; }
+  for (const u of data.users) {
+    el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
+      h('div', { style: 'flex:1;min-width:0' },
+        h('div', { className: 'user-name' }, u.display_name || '（未取得名稱）'),
+        h('div', { className: 'user-id' }, u.user_id),
+        u.note ? h('div', { style: 'margin-top:6px' }, h('span', { className: 'tag' }, u.note)) : null,
+        h('div', { className: 'user-meta', style: 'margin-top:6px' }, '加入時間：' + fmtTime(u.added_at))),
+      h('button', { className: 'btn-red btn-sm', 'data-action': 'unmute',
+                    onclick: () => removeMuted(u.user_id, u.display_name) }, '移除'))));
+  }
+}
+
+function addMuted(userId, note, after) {
+  return adminFetch('/ai-muted', 'POST', { user_id: userId, note: note || '' }).then(r => {
+    let msg = r.created ? '已加入不回覆名單' : '已在名單中，備註已更新';
+    if (!r.name_fetched) msg += '（無法取得 LINE 名稱）';
+    if (!r.saved) msg += '（' + (r.warning || '未寫入儲存空間') + '）';
+    showToast(msg, !r.saved);
+    loadMuted();
+    loadMutedCandidates();
+    if (after) after();
+    return r;
+  }).catch(e => { showToast(e.message, true); throw e; });
+}
+
+function addMutedFromForm() {
+  const uid = document.getElementById('mutedUid').value.trim();
+  const note = document.getElementById('mutedNote').value.trim();
+  if (!uid) { showToast('請輸入 LINE User ID', true); return; }
+  addMuted(uid, note).then(() => {
+    document.getElementById('mutedUid').value = '';
+    document.getElementById('mutedNote').value = '';
+  }).catch(() => {});
+}
+
+function removeMuted(userId, name) {
+  if (!confirm('確定把「' + (name || userId) + '」移出名單？移除後 AI 會恢復回覆（人工接管狀態不變）。')) return;
+  adminFetch('/ai-muted/' + encodeURIComponent(userId), 'DELETE').then(r => {
+    showToast(r.human_mode ? '已移除（仍在人工接管中，AI 暫不回覆）' : '已移除，AI 恢復回覆');
+    loadMuted();
+    loadMutedCandidates();
+  }).catch(e => showToast(e.message, true));
+}
+
+let mutedCandidatesTimer = null;
+
+function loadMutedCandidates(attempt = 0) {
+  clearTimeout(mutedCandidatesTimer);
+  adminFetch('/ai-muted/candidates').then(data => {
+    mutedCandidates = data.users || [];
+    mutedCandidates.unmapped = data.unmapped_history || 0;
+    mutedCandidates.pending = !!data.names_pending && attempt < 5;
+    renderMutedCandidates();
+    // 名稱在背景補齊中：稍後重新整理，最多 5 次
+    if (mutedCandidates.pending) mutedCandidatesTimer = setTimeout(() => loadMutedCandidates(attempt + 1), 3000);
+  }).catch(e => showToast(e.message, true));
+}
+
+function renderMutedCandidates() {
+  const el = document.getElementById('mutedCandidates');
+  const q = document.getElementById('mutedFilter').value.trim().toLowerCase();
+  const list = mutedCandidates.filter(u => !q ||
+    [u.display_name, u.last_msg, u.user_id].some(v => String(v || '').toLowerCase().includes(q)));
+  el.replaceChildren();
+  if (!list.length) el.append(emptyBox(q ? '找不到符合的使用者' : '目前沒有最近的使用者'));
+  for (const u of list) {
+    el.append(h('div', { className: 'card' }, h('div', { className: 'card-header' },
+      h('div', { style: 'flex:1;min-width:0' },
+        h('div', { className: 'user-meta' }, u.timestamp ? fmtTime(u.timestamp) : '時間不明'),
+        h('div', { className: 'user-name' }, u.display_name || (mutedCandidates.pending ? '（正在取得名稱…）' : '（未取得名稱）')),
+        h('div', { className: 'user-msg' }, u.last_msg || ''),
+        h('div', { className: 'user-id' }, u.user_id)),
+      u.muted
+        ? h('span', { style: 'color:#f59e0b;font-size:12px' }, '已在名單')
+        : h('button', { className: 'btn-outline btn-sm', 'data-action': 'mute', onclick: () => {
+            const note = prompt('備註（選填，例如：熟客／廠商／員工）', '');
+            if (note !== null) addMuted(u.user_id, note.trim()).catch(() => {});
+          } }, '加入名單'))));
+  }
+  if (mutedCandidates.unmapped) {
+    el.append(h('p', { style: 'font-size:12px;color:#666;margin-top:8px' },
+      '另有 ' + mutedCandidates.unmapped + ' 份較早的對話記錄對應不到 User ID（顧客下次傳訊息後就會出現在這裡）。'));
+  }
+}
+
+function fmtTime(ts) {
+  return new Date(ts * 1000).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 function fmtAgo(ts) {

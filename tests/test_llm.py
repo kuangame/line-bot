@@ -30,6 +30,7 @@ for _k in list(os.environ):
                                              "ADMIN_PASSWORD", "ADMIN_USER_ID",
                                              "HUMAN_STATE_PATH", "RAILWAY_VOLUME_MOUNT_PATH",
                                              "HISTORY_DIR", "HISTORY_CONTEXT_MESSAGES",
+                                             "AI_MUTED_PATH", "USER_INDEX_PATH",
                                              "CONFIG_PATH", "IMAGES_DIR", "PUBLIC_BASE_URL"):
         del os.environ[_k]
 os.environ["ANTHROPIC_API_KEY"] = "test-fake-anthropic-key"
@@ -159,6 +160,12 @@ def reset_history_state():
               main._summary_mem, main._summary_running, main._summary_rerun, main._summary_threads):
         d.clear()
     main._history_backed_up.clear()
+    # 不由 AI 回覆名單與使用者索引：預設只存在記憶體，不沿用其他測試的暫存路徑
+    main._ai_muted_path = None
+    main._user_index_path = None
+    main._ai_muted_load_warning = ""
+    for d in (main._ai_muted, main._user_index, main._ai_send_locks):
+        d.clear()
 
 
 class LLMTestBase(unittest.TestCase):
