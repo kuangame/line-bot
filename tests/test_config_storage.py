@@ -245,7 +245,7 @@ class ConfigStorageTests(base.LLMTestBase):
             r = self.save(new_cfg)
         self.assertEqual(r.json(), {"ok": True})
         self.assertTrue(any(c.args[1] == self.cfg_path for c in spy.call_args_list), "要用 os.replace 寫入")
-        self.assertEqual(self.read_cfg(), new_cfg)
+        self.assertEqual(self.read_cfg(), main.normalize_config(new_cfg))   # 舊 image_url 存成照片清單
         self.assertEqual([n for n in os.listdir(self.vol) if n.endswith(".tmp")], [])
         self.assert_same_system_both_models("後台新版：營業到 22:00")
         self.assert_no_github_writes()
@@ -478,11 +478,14 @@ class ConfigStorageTests(base.LLMTestBase):
         html = main.ADMIN_HTML
         self.assertIn("function saveFailed(r, fallback)", html)
         self.assertIn("r && r.error ? fallback + '：' + r.error", html)
-        self.assertIn("data.error ? '：' + data.error", html)
+        self.assertIn("data && data.error ? '（' + data.error + '）'", html)   # 上傳失敗顯示伺服器原因
         self.assertIn("'還原失敗：' + r.error", html)
-        for fn in ("saveRule", "deleteRule", "saveInfo"):
+        for fn in ("saveRules", "saveInfo"):
             body = html.split(f"function {fn}(")[1].split("\nfunction ")[0]
             self.assertIn("saveFailed(r,", body, fn)
+        for fn in ("saveRule", "deleteRule", "moveRule"):   # 關鍵字的儲存都經過 saveRules
+            body = html.split(f"function {fn}(")[1].split("\nfunction ")[0]
+            self.assertIn("saveRules(", body, fn)
 
     # ── 不把私人資料放進設定 ────────────────────────────────────
     def test_private_data_not_in_config_or_images(self):
