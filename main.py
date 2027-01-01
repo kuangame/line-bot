@@ -839,6 +839,17 @@ def append_history(user_id: str, role: str, content: str, **flags) -> dict:
         _append_record_locked(user_id, record)
     return record
 
+RICH_MENU_CONTEXT = "（顧客點了圖文選單「{text}」，官方帳號已自動回覆，不需要再回答）"
+CURRENT_MESSAGE_LABEL = "【顧客目前的訊息】\n"
+
+def _llm_content(r: dict) -> str:
+    if r["role"] == "assistant":
+        return strip_photo_markers(r["content"])
+    if r.get("rich_menu"):
+        # 圖文選單按鈕：官方帳號已回答，呈現成已處理的上下文，不是待回答的問題（既有歷史也適用）
+        return RICH_MENU_CONTEXT.format(text=r["content"].strip())
+    return r["content"]
+
 def build_llm_messages(history: list[dict], current: str) -> list[dict]:
     """先前最近 N 則 + 目前訊息，整理成 user 開頭、user 結尾、正確交替的 messages。"""
     limit = history_context_limit()
@@ -846,12 +857,18 @@ def build_llm_messages(history: list[dict], current: str) -> list[dict]:
              if r.get("role") in ("user", "assistant") and isinstance(r.get("content"), str) and r["content"].strip()]
     prior = prior[-limit:] if limit else []
     msgs: list[dict] = []
-    for role, content in [(r["role"], strip_photo_markers(r["content"]) if r["role"] == "assistant" else r["content"])
-                          for r in prior] + [("user", current)]:
+    rich_menu_turn = False   # 最後一個 user 段落是否含圖文選單上下文
+    for r in prior + [{"role": "user", "content": current, "current": True}]:
+        role, content = r["role"], _llm_content(r)
         if msgs and msgs[-1]["role"] == role:
+            if r.get("current") and rich_menu_turn:
+                # 和圖文選單上下文合併時，標明哪一則才是要回答的目前訊息
+                content = CURRENT_MESSAGE_LABEL + content
             msgs[-1]["content"] += "\n" + content
         else:
             msgs.append({"role": role, "content": content})
+            rich_menu_turn = False
+        rich_menu_turn = rich_menu_turn or bool(role == "user" and r.get("rich_menu"))
     while msgs and msgs[0]["role"] != "user":
         msgs.pop(0)
     return msgs
@@ -981,6 +998,10 @@ def _format_for_summary(records: list[dict]) -> str:
             continue
         if r.get("role") == STAFF_NOTE_ROLE:
             lines.append(_format_staff_note_for_summary(r))
+            continue
+        if r.get("role") == "user" and r.get("rich_menu"):
+            # 圖文選單按鈕：官方帳號已自動回覆，不是待處理的問題
+            lines.append(f"顧客點了圖文選單「{content[:SUMMARY_MSG_CHARS]}」（官方帳號已自動回覆，不需處理）")
             continue
         if r.get("role") == "user":
             who = "顧客（人工接管中）" if r.get("human_mode") else "顧客"
