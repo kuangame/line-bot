@@ -405,10 +405,16 @@ class ReleaseDialogTests(unittest.TestCase):
 
     def test_dialog_markup(self):
         dlg = self.page.split('id="releaseOverlay"')[1].split('id="toast"')[0]
-        for needle in ("真人處理重點（選填）", 'placeholder="已報春酒 5000 元菜單，客人考慮中"', "<textarea",
+        for needle in ("真人處理重點（選填）", "<textarea",
                        'id="releaseNote"', 'maxlength="500"', ">確認</button>", ">取消</button>",
                        "confirmRelease()", "closeRelease()"):
             self.assertIn(needle, dlg)
+        # v1.10.1：輸入框完全空白，不放範例 placeholder
+        textarea = re.search(r'<textarea id="releaseNote"[^>]*>(.*?)</textarea>', dlg, re.S)
+        self.assertIsNotNone(textarea)
+        self.assertNotIn("placeholder", textarea.group(0))
+        self.assertEqual(textarea.group(1), "")
+        self.assertNotIn("已報春酒", dlg)
         self.assertEqual(main.STAFF_NOTE_MAX, 500)
 
     def test_release_button_opens_dialog(self):
@@ -440,6 +446,7 @@ class ReleaseDialogTests(unittest.TestCase):
             self.assertNotIn("innerHTML", body, name)
             self.assertNotIn("${", body, name)
         self.assertIn("textContent = u.display_name || u.user_id", self.func("openRelease"))
+        self.assertIn("getElementById('releaseNote').value = ''", self.func("openRelease"))   # 每次打開都清空
 
     @unittest.skipUnless(shutil.which("node"), "沒有 node")
     def test_javascript_syntax(self):

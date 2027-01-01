@@ -3097,7 +3097,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <h2 id="releaseTitle">解除接管</h2>
     <div id="releaseWho" class="user-name" style="margin-bottom:12px"></div>
     <label for="releaseNote">真人處理重點（選填）</label>
-    <textarea id="releaseNote" rows="4" maxlength="500" placeholder="已報春酒 5000 元菜單，客人考慮中"></textarea>
+    <textarea id="releaseNote" rows="4" maxlength="500"></textarea>
     <p style="font-size:12px;color:#666;margin-top:6px">解除後 AI 恢復回覆，並知道真人客服已處理完成，不會再說「已轉交專人」。</p>
     <div class="row" style="margin-top:16px">
       <button class="btn-green" id="releaseConfirm" style="flex:1" onclick="confirmRelease()">確認</button>
