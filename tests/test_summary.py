@@ -426,8 +426,8 @@ class SummaryTests(th.HistoryTests):
         self.seed_n(40)
         self.round("那我要訂")
         body = self.claude_body()
-        self.assertEqual(body["system"], self.expected_system())
-        self.assertIn("只是顧客背景資料", body["system"])
+        self.assertEqual(main.system_text(body["system"]), self.expected_system())
+        self.assertIn("只是顧客背景資料", main.system_text(body["system"]))
         msgs = body["messages"]
         self.assertEqual(msgs[-1], {"role": "user", "content": "那我要訂"})
         self.assertEqual(msgs[0], {"role": "user", "content": "m20"})   # 仍是最近 20 則
@@ -452,14 +452,14 @@ class SummaryTests(th.HistoryTests):
         main._config = {"restaurant_info": "後台新版設定", "keyword_replies": []}
         with contextlib.redirect_stdout(io.StringIO()):
             main.ask_llm("hi", [], summary=SUMMARY_TEXT)
-        self.assertEqual(self.claude_body()["system"],
+        self.assertEqual(main.system_text(self.claude_body()["system"]),
                          "後台新版設定\n\n" + main.SUMMARY_PROMPT_HEADER + SUMMARY_TEXT)
 
     def test_no_summary_keeps_plain_system(self):
         self.real_llm()
         main.schedule_summary = lambda uid: None
         self.round("你好")
-        self.assertEqual(self.claude_body()["system"], "你是象象")
+        self.assertEqual(main.system_text(self.claude_body()["system"]), "你是象象")
 
     def test_empty_config_still_fallback_reply(self):
         self.real_llm()

@@ -231,7 +231,7 @@ class StaffNoteTests(_Base):
         self.real_llm()
         main._config = {"restaurant_info": "你是象象", "keyword_replies": []}
         self.round("請問結果呢")
-        self.assertIn(self.expected_staff(), ANTH["requests"][-1]["body"]["system"])
+        self.assertIn(self.expected_staff(), main.system_text(ANTH["requests"][-1]["body"]["system"]))
 
     def test_legacy_history_compatible(self):
         self.use_dir()
@@ -274,7 +274,7 @@ class StaffNoteTests(_Base):
         # Claude
         self.round("請問結果呢")
         body = ANTH["requests"][-1]["body"]
-        self.assertEqual(body["system"], "你是象象\n\n" + main.STAFF_NOTE_PROMPT_HEADER + self.expected_staff())
+        self.assertEqual(main.system_text(body["system"]), "你是象象\n\n" + main.STAFF_NOTE_PROMPT_HEADER + self.expected_staff())
         self.assert_alternating(body["messages"])
         self.assertEqual(body["messages"][-1]["content"], "好\n菜單多少錢？\n請問結果呢")
         for m in body["messages"]:
@@ -283,7 +283,7 @@ class StaffNoteTests(_Base):
         ANTH["script"].append("401")
         self.round("那我再想想")
         mm = [p for p in self.net.posts if "minimax" in p["url"]][-1]["json"]["messages"]
-        self.assertEqual(mm[0], {"role": "system", "content": body["system"]})
+        self.assertEqual(mm[0], {"role": "system", "content": main.system_text(body["system"])})
         self.assert_alternating(mm[1:])
         # 客服設定沒被改
         self.assertEqual(main._config["restaurant_info"], "你是象象")

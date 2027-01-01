@@ -273,7 +273,7 @@ class HistoryTests(hm.HumanTakeoverTests):
         self.seed(UID, [("user", "我要訂位"), ("assistant", MENU)])
         self.round("4")
         body = self.claude_body()
-        self.assertEqual(body["system"], "你是象象")
+        self.assertEqual(main.system_text(body["system"]), "你是象象")
         self.assertEqual(body["messages"], self._expected_menu_context())
         self.assertEqual(self.pairs()[-2:], [("user", "4"), ("assistant", "您好！我是象象～")])
 

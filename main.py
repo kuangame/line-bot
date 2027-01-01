@@ -846,7 +846,8 @@ def build_llm_messages(history: list[dict], current: str) -> list[dict]:
              if r.get("role") in ("user", "assistant") and isinstance(r.get("content"), str) and r["content"].strip()]
     prior = prior[-limit:] if limit else []
     msgs: list[dict] = []
-    for role, content in [(r["role"], r["content"]) for r in prior] + [("user", current)]:
+    for role, content in [(r["role"], strip_photo_markers(r["content"]) if r["role"] == "assistant" else r["content"])
+                          for r in prior] + [("user", current)]:
         if msgs and msgs[-1]["role"] == role:
             msgs[-1]["content"] += "\n" + content
         else:
@@ -975,7 +976,7 @@ def _summary_pending(history: list[dict], state: dict) -> list[dict]:
 def _format_for_summary(records: list[dict]) -> str:
     lines = []
     for r in records:
-        content = r.get("content", "").strip()
+        content = strip_photo_markers(r.get("content", "")).strip()
         if not content and r.get("role") != STAFF_NOTE_ROLE:
             continue
         if r.get("role") == STAFF_NOTE_ROLE:
@@ -998,7 +999,7 @@ def _format_staff_note_for_summary(r: dict) -> str:
 
 def _clean_summary(text: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
-    text = strip_markdown(text)
+    text = strip_markdown(strip_photo_markers(text))
     return text[:SUMMARY_MAX_CHARS].strip()
 
 def _summarize_claude(content: str) -> str:
@@ -1086,13 +1087,6 @@ def schedule_summary(user_id: str) -> threading.Thread | None:
         return None
     return t
 
-def system_prompt_with_summary(system_prompt: str, summary: str) -> str:
-    """以目前後台客服設定為基礎，動態附加顧客摘要（不改 config.json）。"""
-    summary = (summary or "").strip()
-    if not summary:
-        return system_prompt
-    return f"{system_prompt}\n\n{SUMMARY_PROMPT_HEADER}{summary}"
-
 # ── 真人客服處理完成標記 ─────────────────────────────────────────
 # 工作人員在 LINE OA Manager 的回覆不會進 webhook，所以解除接管時在歷史加一筆 staff_note，
 # 回覆時把「最近一次」的結束記錄放進 system 提示（Claude 與 MiniMax 相同），不改 config.json。
@@ -1116,10 +1110,34 @@ def staff_note_prompt(history: list[dict]) -> str:
     return (f"{STAFF_NOTE_PROMPT_HEADER}真人客服已處理完先前轉交的問題：{note}。"
             "不要再說已轉交專人或請客人稍候，除非客人提出新的需要轉交的問題。")
 
-def build_system_prompt(system_prompt: str, summary: str = "", history: list[dict] | None = None) -> str:
-    prompt = system_prompt_with_summary(system_prompt, summary)
+def build_system_parts(system_prompt: str, summary: str = "", history: list[dict] | None = None) -> tuple[str, str]:
+    """(固定部分, 變動部分)。固定部分 = 後台客服設定 + 照片清單（設定沒變就完全相同，給 Claude 快取）；
+    變動部分 = 顧客摘要、真人客服處理狀態，放在快取點之後。"""
+    catalog = photo_catalog_prompt()
+    stable = f"{system_prompt}\n\n{catalog}" if catalog else system_prompt
+    summary = (summary or "").strip()
+    dynamic = [f"{SUMMARY_PROMPT_HEADER}{summary}"] if summary else []
     staff = staff_note_prompt(history or [])
-    return f"{prompt}\n\n{staff}" if staff else prompt
+    if staff:
+        dynamic.append(staff)
+    return stable, "\n\n".join(dynamic)
+
+def build_system_prompt(system_prompt: str, summary: str = "", history: list[dict] | None = None) -> str:
+    """單一字串版本（MiniMax 用）；內容與 Claude 的兩段 system 依序相接相同。"""
+    return "\n\n".join(p for p in build_system_parts(system_prompt, summary, history) if p)
+
+def claude_system_blocks(stable: str, dynamic: str = "") -> list[dict]:
+    """固定部分加上 cache_control（提示快取）；變動部分放在快取點之後，不影響快取。"""
+    blocks = [{"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}}]
+    if dynamic:
+        blocks.append({"type": "text", "text": dynamic})
+    return blocks
+
+def system_text(system) -> str:
+    """把 Claude 的 system（字串或 text blocks）還原成單一字串。"""
+    if isinstance(system, str):
+        return system
+    return "\n\n".join(b.get("text", "") for b in system or [] if isinstance(b, dict))
 
 # ── 人工模式 ──────────────────────────────────────────────────────
 def is_human_mode(user_id: str) -> bool:
@@ -1355,14 +1373,15 @@ def list_ai_muted() -> list[dict]:
         items = [{"user_id": uid, **info} for uid, info in _ai_muted.items()]
     return sorted(items, key=lambda u: -u["added_at"])
 
-def _deliver_unless_muted(user_id: str, record: tuple[str, str] | None, send, *args) -> bool:
+def _deliver_unless_muted(user_id: str, record: tuple | None, send, *args) -> bool:
     """送出前在送出鎖內最後檢查一次名單；被加入名單就不記錄助理回覆、不送出。"""
     with _ai_send_lock(user_id):
         if is_ai_muted(user_id):
             print("[ai-muted] 回覆準備期間已加入名單，取消送出")
             return False
         if record:
-            append_history(user_id, "assistant", record[0], source=record[1])
+            extra = record[2] if len(record) > 2 and record[2] else {}
+            append_history(user_id, "assistant", record[0], source=record[1], **extra)
         send(*args)
         return True
 
@@ -2159,10 +2178,15 @@ def normalize_rule(rule):
     return out
 
 def normalize_config(cfg: dict) -> dict:
-    """keyword_replies 每條規則都轉成 image_urls 清單；其他欄位不動。回傳新的 dict。"""
-    if not isinstance(cfg, dict) or not isinstance(cfg.get("keyword_replies"), list):
+    """keyword_replies 每條規則都轉成 image_urls 清單、段落照片清掉格式不對的項目；其他欄位不動。回傳新的 dict。"""
+    if not isinstance(cfg, dict):
         return cfg
-    return {**cfg, "keyword_replies": [normalize_rule(r) for r in cfg["keyword_replies"]]}
+    out = dict(cfg)
+    if isinstance(cfg.get("keyword_replies"), list):
+        out["keyword_replies"] = [normalize_rule(r) for r in cfg["keyword_replies"]]
+    if INFO_PHOTOS_KEY in cfg:
+        out[INFO_PHOTOS_KEY] = normalize_info_photos(cfg[INFO_PHOTOS_KEY])
+    return out
 
 def keyword_images_error(cfg: dict) -> str | None:
     """後台儲存前檢查照片清單；格式不對或超過上限時回傳錯誤訊息。"""
@@ -2215,6 +2239,181 @@ def build_reply_messages(text: str, image_urls: list[str]) -> list[dict]:
     for url in image_urls[:LINE_REPLY_MAX_MESSAGES - len(msgs)]:
         msgs.append({"type": "image", "originalContentUrl": url, "previewImageUrl": url})
     return msgs
+
+# ── 餐廳資料段落的照片（只傳給客人，模型只看得到文字說明） ─────────
+# restaurant_info 維持純文字；照片另外存在 _config["info_photos"]：
+#   [{"title": "場地", "nth": 0, "photos": [{"url": "https://...", "caption": "大象廳照片"}]},
+#    {"persona": true, "photos": [...]}]
+# 以「段落標題 + 同名段落中的第幾個（nth）」對應到 restaurant_info 裡的 ## 段落（同名段落也分得開），
+# persona 代表第一個 ## 之前的「人設與指示」。後台儲存時依畫面上卡片的目前標題與順序重新計算，
+# 所以改名、調整順序時照片跟著原本的段落；刪掉段落時照片從設定移除（伺服器上的檔案不刪）。
+# 對不到段落的項目（例如文字在別處被改過）回覆時略過，不會傳錯照片。
+INFO_PHOTOS_KEY = "info_photos"
+INFO_PERSONA_TITLE = "人設與指示"
+MAX_PHOTOS_PER_SECTION = 10
+INFO_PHOTO_CAPTION_MAX = 40
+PHOTO_MARKER_RE = re.compile(r"\[\[\s*圖片?\s*[:：]\s*([^\[\]\n]{0,40}?)\s*\]\]")
+PHOTO_ONLY_REPLY = "提供照片給您參考。"
+
+def _info_heading_title(line: str) -> str | None:
+    """與後台 infoHeadingTitle 相同：## 開頭（### 不算）；「##場地」也算，只有「##」不算。"""
+    m = re.match(r"^##(?!#)(.*)$", line)
+    if not m:
+        return None
+    if not line.startswith("## ") and not m.group(1).strip():
+        return None
+    return m.group(1).strip()
+
+def info_section_keys(text: str) -> list[tuple[str | None, int]]:
+    """restaurant_info 的段落順序：[(None, 0)] 代表人設與指示，其餘為 (標題, 同名第幾個)。"""
+    keys: list[tuple[str | None, int]] = []
+    counts: dict[str, int] = {}
+    seen_heading = False
+    for line in str(text or "").split("\n"):
+        title = _info_heading_title(line)
+        if title is None:
+            if not seen_heading and not keys:
+                keys.append((None, 0))
+            continue
+        seen_heading = True
+        keys.append((title, counts.get(title, 0)))
+        counts[title] = counts.get(title, 0) + 1
+    return keys
+
+def _clean_caption(caption) -> str:
+    text = PHOTO_MARKER_RE.sub("", caption) if isinstance(caption, str) else ""
+    return re.sub(r"\s+", " ", text).strip()
+
+def _entry_key(entry: dict) -> tuple[str | None, int] | None:
+    if entry.get("persona") is True:
+        return (None, 0)
+    title, nth = entry.get("title"), entry.get("nth", 0)
+    if not isinstance(title, str) or not title.strip() or isinstance(nth, bool) or not isinstance(nth, int) or nth < 0:
+        return None
+    return (title.strip(), nth)
+
+def normalize_info_photos(raw) -> list[dict]:
+    """清掉格式不對的項目與照片、說明去多餘空白；同一段落重複的項目合併。不修改傳入的資料。"""
+    out: list[dict] = []
+    by_key: dict = {}
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        key = _entry_key(entry)
+        if key is None:
+            continue
+        photos = []
+        for p in entry.get("photos") if isinstance(entry.get("photos"), list) else []:
+            if not isinstance(p, dict) or not isinstance(p.get("url"), str):
+                continue
+            url, caption = p["url"].strip(), _clean_caption(p.get("caption"))
+            if url.lower().startswith("https://") and caption:
+                photos.append({"url": url, "caption": caption[:INFO_PHOTO_CAPTION_MAX]})
+        if not photos:
+            continue
+        if key in by_key:
+            by_key[key]["photos"].extend(photos)
+            continue
+        item = {"persona": True} if key[0] is None else {"title": key[0], "nth": key[1]}
+        item["photos"] = photos
+        by_key[key] = item
+        out.append(item)
+    return out
+
+def info_photos_error(cfg: dict) -> str | None:
+    """後台儲存前檢查段落照片；沒有這個欄位（舊版頁面）時不檢查。"""
+    if INFO_PHOTOS_KEY not in cfg:
+        return None
+    raw = cfg[INFO_PHOTOS_KEY]
+    if not isinstance(raw, list):
+        return "段落照片格式不正確"
+    for entry in raw:
+        if not isinstance(entry, dict) or _entry_key(entry) is None or not isinstance(entry.get("photos"), list):
+            return "段落照片格式不正確"
+        name = INFO_PERSONA_TITLE if entry.get("persona") is True else entry["title"].strip()
+        if len(entry["photos"]) > MAX_PHOTOS_PER_SECTION:
+            return f"「{name}」超過 {MAX_PHOTOS_PER_SECTION} 張照片"
+        for p in entry["photos"]:
+            if not isinstance(p, dict) or not isinstance(p.get("url"), str) or not isinstance(p.get("caption", ""), str):
+                return f"「{name}」的照片格式不正確"
+            if not p["url"].strip().lower().startswith("https://"):
+                return f"「{name}」的照片網址要以 https:// 開頭"
+            caption = _clean_caption(p.get("caption"))
+            if not caption:
+                return f"「{name}」有照片還沒填寫說明"
+            if len(caption) > INFO_PHOTO_CAPTION_MAX:
+                return f"「{name}」的照片說明請在 {INFO_PHOTO_CAPTION_MAX} 個字以內"
+    return None
+
+def info_photo_catalog(cfg: dict | None = None) -> list[dict]:
+    """依 restaurant_info 的段落順序列出可用照片，編號 p1、p2…（設定沒變時編號固定，提示可被快取）。
+    對不到段落的項目略過。"""
+    cfg = _config if cfg is None else cfg
+    if not isinstance(cfg, dict):
+        return []
+    entries = {}
+    for entry in normalize_info_photos(cfg.get(INFO_PHOTOS_KEY)):
+        entries[_entry_key(entry)] = entry["photos"]
+    catalog: list[dict] = []
+    if not entries:
+        return catalog
+    for key in info_section_keys(cfg.get("restaurant_info") or ""):
+        for p in entries.get(key, []):
+            catalog.append({"id": f"p{len(catalog) + 1}", "section": key[0] or INFO_PERSONA_TITLE,
+                            "caption": p["caption"], "url": p["url"]})
+    return catalog
+
+def photo_catalog_prompt(cfg: dict | None = None) -> str:
+    """給模型的照片清單（只有編號、段落、說明，沒有網址也沒有圖片內容）；沒有照片時回傳空字串。"""
+    catalog = info_photo_catalog(cfg)
+    if not catalog:
+        return ""
+    lines = "\n".join(f"- {p['id']}｜{p['section']}｜{p['caption']}" for p in catalog)
+    return ("【可以傳給客人的照片】\n"
+            "下面是系統可以直接傳給客人的照片，你看不到照片，只能依說明判斷。"
+            "只有在客人想看、或看照片對客人明顯有幫助時，才在回覆裡加上標記 [[圖:編號]]，例如 [[圖:p1]]；"
+            "系統會拿掉標記，在文字後面附上照片。請節制使用：大多數回覆不需要照片，一次最多 4 張，"
+            "不要重複附同一張，不要附清單以外的編號，也不要在文字裡提到編號或標記。\n"
+            f"{lines}")
+
+def extract_photo_markers(text: str) -> tuple[str, list[str]]:
+    """移除所有 [[圖:id]] 標記，回傳 (給客人的文字, 依出現順序去重的 id)；沒有標記時文字原樣回傳。"""
+    text = text or ""
+    ids: list[str] = []
+    for m in PHOTO_MARKER_RE.finditer(text):
+        pid = m.group(1).strip().lower()
+        if pid and pid not in ids:
+            ids.append(pid)
+    if not PHOTO_MARKER_RE.search(text):
+        return text, ids
+    cleaned = PHOTO_MARKER_RE.sub("", text)
+    cleaned = re.sub(r"[ \t　]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"[ \t　]{2,}", " ", cleaned)
+    return cleaned.strip(), ids
+
+def strip_photo_markers(text: str) -> str:
+    return extract_photo_markers(text)[0]
+
+def resolve_reply_photos(text: str) -> tuple[str, list[dict]]:
+    """回覆文字 → (移除標記的文字, 標記對應到的照片)；不存在的編號忽略，同一張照片（網址）只取一次。"""
+    cleaned, ids = extract_photo_markers(text)
+    by_id = {p["id"]: p for p in info_photo_catalog()} if ids else {}
+    photos: list[dict] = []
+    for pid in ids:
+        p = by_id.get(pid)
+        if p and all(p["url"] != q["url"] for q in photos):
+            photos.append(p)
+    return cleaned, photos
+
+def merge_reply_images(*groups: list[str], limit: int = LINE_REPLY_MAX_MESSAGES - 1) -> list[str]:
+    """依序合併多組照片網址、跨組去重，最多 limit 張（1 則文字 + 最多 4 張 = LINE 上限 5 則）。"""
+    out: list[str] = []
+    for group in groups:
+        for url in group:
+            if url not in out and len(out) < max(limit, 0):
+                out.append(url)
+    return out
 
 # ── 圖文選單略過文字（存在 volume 的 config.json） ───────────────
 # 官方帳號圖文選單按鈕送出的文字由 LINE 官方帳號自己的自動回覆處理；象象完全不回，只記錄對話。
@@ -2297,9 +2496,12 @@ def remove_rich_menu_skip(text: str) -> dict:
     return {"removed": removed, "items": current, "saved": saved, "error": error}
 
 def _store_admin_config(cfg: dict) -> tuple[bool, str]:
-    """後台儲存餐廳資料／關鍵字：清單一律沿用伺服器目前的版本，不採用頁面送來的（可能過期）。"""
+    """後台儲存餐廳資料／關鍵字：略過文字清單一律沿用伺服器目前的版本，不採用頁面送來的（可能過期）。"""
     with _config_lock:
         cfg = normalize_config({k: v for k, v in cfg.items() if k != RICH_MENU_SKIP_KEY})
+        # 舊版頁面送來的設定沒有段落照片欄位：沿用伺服器目前的照片，不因此清空
+        if INFO_PHOTOS_KEY not in cfg and INFO_PHOTOS_KEY in _config:
+            cfg[INFO_PHOTOS_KEY] = _config[INFO_PHOTOS_KEY]
         if RICH_MENU_SKIP_KEY in _config:
             cfg[RICH_MENU_SKIP_KEY] = _config[RICH_MENU_SKIP_KEY]
         return _store_config(cfg, "後台儲存設定")
@@ -2402,8 +2604,8 @@ def _is_transient_anthropic_error(e: Exception) -> bool:
     status = getattr(e, "status_code", None)
     return isinstance(status, int) and (status == 429 or status >= 500)
 
-def ask_claude(user_message, system_prompt: str) -> str:
-    """呼叫 Claude；任何失敗都 raise，由 ask_llm 改走 MiniMax。
+def ask_claude(user_message, system_prompt) -> str:
+    """呼叫 Claude；任何失敗都 raise，由 ask_llm 改走 MiniMax。system_prompt 可以是字串或 text blocks。
     暫時性錯誤（連線、429、5xx）在總時間 ANTHROPIC_TOTAL_BUDGET 內快速重試一次。"""
     messages = _as_messages(user_message)   # 重試時用同一份
     deadline = time.monotonic() + ANTHROPIC_TOTAL_BUDGET
@@ -2442,14 +2644,16 @@ def ask_llm(user_message: str, history: list[dict] | None = None, summary: str =
         # 沒有客服資料時不讓模型以一般助理身分回答
         print(f"[llm] 沒有客服設定 source={_config_source}，回覆預設訊息")
         return FALLBACK_REPLY
-    system_prompt = build_system_prompt(base_prompt, summary, history)
+    stable, dynamic = build_system_parts(base_prompt, summary, history)
+    system_prompt = "\n\n".join(p for p in (stable, dynamic) if p)
     messages = build_llm_messages(history or [], user_message)
     print(f"[llm] config source={_config_source} restaurant_info_chars={len(base_prompt)} "
           f"context_messages={len(messages)} summary={'yes' if summary.strip() else 'no'} "
-          f"staff_note={'yes' if latest_staff_note(history or []) else 'no'}")
+          f"staff_note={'yes' if latest_staff_note(history or []) else 'no'} "
+          f"photos={len(info_photo_catalog())}")
     if ANTHROPIC_API_KEY:
         try:
-            reply = ask_claude(messages, system_prompt)
+            reply = ask_claude(messages, claude_system_blocks(stable, dynamic))
             print(f"[anthropic] reply ok model={ANTHROPIC_MODEL}")
             return reply
         except Exception as e:
@@ -2500,8 +2704,9 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     # 文字：關鍵字優先，否則走 AI
     text_rule = find_text_rule(combined)
     source = "keyword"
+    photos: list[dict] = []
     if text_rule:
-        reply_text_content = text_rule["text"]
+        reply_text_content, photos = resolve_reply_photos(text_rule["text"])
     else:
         source = "llm"
         try:
@@ -2514,6 +2719,11 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
             schedule_summary(user_id)
             return
 
+        # 段落照片標記：先移除（不論 Claude 或 MiniMax），之後的判斷、記錄、送出都用乾淨的文字
+        reply_text_content, photos = resolve_reply_photos(reply_text_content)
+        if not reply_text_content.strip():
+            reply_text_content = PHOTO_ONLY_REPLY if photos else FALLBACK_REPLY
+
         HANDOFF_PHRASES = ["幫您轉交給專人", "轉交給專人處理"]
         if any(p in reply_text_content for p in HANDOFF_PHRASES):
             source = "handoff"
@@ -2524,12 +2734,21 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
                 for admin_id in ADMIN_USER_IDS:
                     asyncio.create_task(asyncio.to_thread(_notify_admin_unless_muted, user_id, admin_id, msg))
 
-    # 圖片：掃描 AI/關鍵字的回覆文字，依規則順序附上命中規則的所有照片（多條規則合併、去重）
-    # 組合成單一次回覆：1 則文字 + 最多 4 張照片，共最多 5 則
-    line_msgs = build_reply_messages(reply_text_content, find_images_in_text(reply_text_content))
+    if not reply_text_content.strip():
+        reply_text_content = PHOTO_ONLY_REPLY if photos else FALLBACK_REPLY
+    # 圖片：先放回覆標記的段落照片（依標記順序），再掃描回覆文字附上命中關鍵字規則的照片；
+    # 兩者合併、同一張照片只傳一次，組合成單一次回覆：1 則文字 + 最多 4 張照片，共最多 5 則
+    image_urls = merge_reply_images([p["url"] for p in photos], find_images_in_text(reply_text_content))
+    line_msgs = build_reply_messages(reply_text_content, image_urls)
+    sent = [{"id": p["id"], "section": p["section"], "caption": p["caption"], "url": p["url"]}
+            for p in photos if p["url"] in image_urls]
+    if photos:
+        print(f"[photos] marked={len(photos)} sent={len(sent)} images_total={len(image_urls)}")
 
     # 送出前先記錄（LINE 回覆失敗也保留）；這段期間被加入名單就不記錄也不送出
-    await asyncio.to_thread(_deliver_unless_muted, user_id, (reply_text_content, source),
+    # 歷史只存乾淨的文字；傳了哪些段落照片另外記在 photos 欄位
+    await asyncio.to_thread(_deliver_unless_muted, user_id,
+                            (reply_text_content, source, {"photos": sent} if sent else None),
                             reply_messages, reply_token, line_msgs)
     # 回覆送出後才在背景更新摘要，不延遲回覆
     schedule_summary(user_id)
@@ -2627,7 +2846,7 @@ async def api_update_config(request: Request):
         cfg = None
     if not _valid_config(cfg):
         return JSONResponse({"ok": False, "error": "設定格式不正確"}, status_code=400)
-    error = keyword_images_error(cfg)
+    error = keyword_images_error(cfg) or info_photos_error(cfg)
     if error:
         return JSONResponse({"ok": False, "error": error}, status_code=400)
     ok, error = await asyncio.to_thread(_store_admin_config, cfg)
@@ -3006,6 +3225,11 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 .move-btn { background: transparent; border: 1px solid #444; color: #ccc; padding: 4px 8px; font-size: 12px; border-radius: 6px; }
 .move-btn:disabled { opacity: .3; cursor: default; }
 .unsaved-note { font-size: 12px; color: #fbbf24; margin-top: 8px; }
+.info-photos { margin-top: 12px; border-top: 1px solid #2a2a2a; padding-top: 10px; }
+.info-photos .ph-caption { flex: 1; margin-bottom: 0; font-size: 13px; padding: 6px 8px; min-width: 0; }
+.info-photos .ph-caption.missing { border-color: #ef4444; }
+.ph-badge { font-size: 11px; color: #4ade80; margin-left: 8px; }
+.info-section-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
 .toast { position: fixed; bottom: 24px; right: 20px; padding: 10px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; z-index: 200; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .toast.show { opacity: 1; }
 .hidden { display: none !important; }
@@ -3089,6 +3313,8 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
       </div>
     </div>
     <p style="font-size:12px;color:#666;margin-bottom:12px">點段落標題展開編輯，用「↑」「↓」調整段落順序（「人設與指示」固定在最上面），按「儲存餐廳資料」後才會生效，每次儲存保留版本記錄</p>
+    <p style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.6">每個段落都可以放照片，每張照片要寫一句簡短說明（例如「大象廳照片」）。AI 看不到照片，只會看到說明，覺得對客人有幫助時才會附上照片；照片會接在文字後面傳出，和關鍵字規則的照片合併計算，<b>一次最多 4 張</b>，重複的照片只傳一次。改段落名稱或調整順序時照片會跟著段落走；刪除段落或照片只會移除設定，伺服器上的照片檔不會刪除。</p>
+    <div id="infoOrphans" class="unsaved-note hidden"></div>
     <div id="infoSections" oninput="markInfoDirty()"></div>
     <div id="infoUnsaved" class="unsaved-note hidden">有尚未儲存的變更</div>
     <button class="btn-green btn-full" style="margin-top:8px" id="saveInfoBtn" onclick="saveInfo()">儲存餐廳資料</button>
@@ -3244,7 +3470,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 
 <script>
 let pw = '';
-let config = { restaurant_info: '', keyword_replies: [] };
+let config = { restaurant_info: '', keyword_replies: [], info_photos: [] };
 
 // ── Auth ──────────────────────────────────────────────────────
 function doLogin() {
@@ -3682,6 +3908,8 @@ function api(path, method = 'GET', body = null) {
 
 // ── Rules render ──────────────────────────────────────────────
 const MAX_IMAGES = 5;        // 每條規則最多 5 張（LINE 一次回覆最多 5 則）
+const MAX_SECTION_PHOTOS = 10;   // 餐廳資料每個段落最多幾張照片（與伺服器 MAX_PHOTOS_PER_SECTION 相同）
+const MAX_PHOTO_CAPTION = 40;    // 照片說明字數上限（與伺服器 INFO_PHOTO_CAPTION_MAX 相同）
 let configSaving = false;    // 關鍵字與餐廳資料共用：同一時間只送一個儲存，避免互相蓋掉
 
 // 舊規則只有 image_url；image_urls 存在時以它為準（空清單代表照片都刪掉了）
@@ -3922,7 +4150,20 @@ function deleteRule(i) {
 
 function saveInfo() {
   if (configSaving) { showToast('正在儲存，請稍候', true); return; }
+  if (infoUploadsInFlight() > 0) { alert('照片還在上傳中，請等上傳完成再儲存'); return; }
+  for (const card of document.querySelectorAll('#infoSections .acc-card')) {
+    if (!addInfoPhotoUrl(card)) { openInfoCard(card); return; }   // 貼了網址但還沒按「加入網址」
+    const missing = card._photos.findIndex(p => !p.caption.trim());
+    if (missing >= 0) {
+      openInfoCard(card);
+      renderInfoPhotos(card);
+      alert('「' + infoCardTitle(card) + '」第 ' + (missing + 1) + ' 張照片還沒寫說明');
+      card.querySelectorAll('.ph-caption')[missing].focus();
+      return;
+    }
+  }
   const text = collectInfoText();
+  const photos = collectInfoPhotos();
   const btn = document.getElementById('saveInfoBtn');
   configSaving = true;
   btn.disabled = true;
@@ -3934,12 +4175,14 @@ function saveInfo() {
     setInfoDirty(true, '儲存失敗，畫面上是尚未儲存的內容；按「重新整理」可改回伺服器上的版本');
     saveFailed(r, '儲存失敗');
   };
-  api('/config', 'POST', { ...config, restaurant_info: text }).then(r => {
+  api('/config', 'POST', { ...config, restaurant_info: text, info_photos: photos }).then(r => {
     if (!r || !r.ok) return fail(r);
     done();
     config.restaurant_info = text;
+    config.info_photos = photos;
     // 儲存期間又有修改就保留畫面；否則依存進去的內容重建，之後的比對以它為準
-    if (collectInfoText() === text) renderInfoSections(text, openInfoIndexes());
+    if (collectInfoText() === text && JSON.stringify(collectInfoPhotos()) === JSON.stringify(photos)
+        && infoUploadsInFlight() === 0) renderInfoSections(text, openInfoIndexes());
     showToast('已儲存');
   }).catch(() => fail(null));
 }
@@ -3987,9 +4230,11 @@ function parseInfoSections(text) {
   const out = [];
   if (pre.length) out.push({ persona: true, title: '人設與指示', heading: null, raw: pre.join('\n'), hasBody: true });
   sections.forEach(s => out.push({ persona: false, title: s.title, heading: s.heading, raw: s.lines.join('\n'), hasBody: s.lines.length > 0 }));
+  const counts = {};
   return out.map((s, i) => {
     const content = s.raw.trimEnd();
-    return { persona: s.persona, title: s.title, origTitle: s.title, heading: s.heading,
+    const nth = s.persona ? 0 : (counts[s.title] = (counts[s.title] || 0) + 1) - 1;
+    return { persona: s.persona, title: s.title, origTitle: s.title, heading: s.heading, nth,
              content, origContent: content, trail: s.raw.slice(content.length),
              origRaw: s.raw, origHasBody: s.hasBody, origIndex: i };
   });
@@ -4020,7 +4265,7 @@ function makeInfoCard(s, open) {
   card._info = s;
   card.innerHTML = `
     <div class="acc-header" onclick="toggleSectionCard(this.parentElement)">
-      <span class="acc-title-text" ${s.persona ? 'style="color:#888"' : ''}>${escHtml(s.title)}</span>
+      <span class="acc-title-text" ${s.persona ? 'style="color:#888"' : ''}>${escHtml(s.title)}</span><span class="ph-badge"></span>
       <input class="acc-title-input" value="${escHtml(s.title)}" />
       ${s.persona ? '' : '<button class="acc-edit-btn" onclick="startEditTitle(this,event)" title="編輯標題">✏</button>'}
       <div style="display:flex;gap:8px;align-items:center">
@@ -4033,16 +4278,51 @@ function makeInfoCard(s, open) {
     </div>
     <div class="acc-body${open ? ' open' : ''}">
       <textarea rows="12" style="margin-bottom:0"></textarea>
+      <div class="info-photos">
+        <label>照片（<span class="ph-count">0</span> / ${MAX_SECTION_PHOTOS} 張）</label>
+        <div class="img-list ph-list"></div>
+        <input type="file" class="ph-file" accept="image/*" multiple onchange="handleInfoUpload(event)" />
+        <div class="row">
+          <input type="text" class="ph-url" placeholder="或貼上照片網址 https://..." style="margin-bottom:0"
+                 onkeydown="if (event.key === 'Enter') { event.preventDefault(); addInfoPhotoUrl(this.closest('.acc-card')); }" />
+          <button type="button" class="btn-outline btn-sm ph-url-btn" onclick="addInfoPhotoUrl(this.closest('.acc-card'))">加入網址</button>
+        </div>
+        <div class="upload-status ph-status"></div>
+      </div>
+      ${s.persona ? '' : '<div class="info-section-actions"><button type="button" class="btn-red btn-sm" onclick="deleteInfoSection(this)">刪除這個段落</button></div>'}
     </div>`;
   // 用 value 設定內容：innerHTML 會吃掉 textarea 開頭的換行
   card.querySelector('textarea').value = s.content;
+  card._photos = (s.photos || []).map(p => ({ url: p.url, caption: p.caption || '' }));
+  card._uploads = 0;
+  renderInfoPhotos(card);
   return card;
+}
+
+// 依（標題, 同名第幾個）把設定裡的照片放到段落上（s.photos），回傳對不到段落的照片張數
+function matchInfoPhotos(sections, infoPhotos) {
+  const entries = (Array.isArray(infoPhotos) ? infoPhotos : []).filter(e => e && Array.isArray(e.photos));
+  const used = new Set();
+  sections.forEach(s => {
+    const k = entries.findIndex((e, j) => !used.has(j) && (s.persona ? e.persona === true
+      : e.persona !== true && typeof e.title === 'string' && e.title.trim() === s.title && (e.nth || 0) === s.nth));
+    if (k >= 0) used.add(k);
+    s.photos = k >= 0 ? entries[k].photos.filter(p => p && typeof p.url === 'string')
+                                         .map(p => ({ url: p.url, caption: typeof p.caption === 'string' ? p.caption : '' })) : [];
+  });
+  return entries.filter((e, j) => !used.has(j)).reduce((n, e) => n + e.photos.length, 0);
 }
 
 function renderInfoSections(text, openIdx = []) {
   const container = document.getElementById('infoSections');
   container.innerHTML = '';
-  parseInfoSections(text).forEach((s, i) => container.appendChild(makeInfoCard(s, openIdx.includes(i))));
+  const sections = parseInfoSections(text);
+  const orphans = matchInfoPhotos(sections, config.info_photos);
+  sections.forEach((s, i) => container.appendChild(makeInfoCard(s, openIdx.includes(i))));
+  // 對不到段落的照片設定（例如文字在別處被改過）：提醒，下次儲存餐廳資料時移除
+  const note = document.getElementById('infoOrphans');
+  note.textContent = orphans ? `有 ${orphans} 張照片原本所屬的段落已經不在了，AI 不會使用；儲存餐廳資料後會從設定移除（照片檔不會刪除）` : '';
+  note.classList.toggle('hidden', !orphans);
   updateInfoMoveButtons();
   setInfoDirty(false);
 }
@@ -4139,6 +4419,165 @@ function collectInfoText() {
     return { ...card._info, title: titleEl ? titleEl.value.trim() : card._info.title,
              content: card.querySelector('textarea').value };
   }));
+}
+
+// 依畫面上卡片的目前標題與順序算出每段的（標題, 同名第幾個）：和儲存後的文字重新切段的結果一致，
+// 所以改名、調整順序後照片仍跟著原本的卡片；內容裡另外打的 ## 行也會算進去
+function collectInfoPhotos() {
+  return buildInfoPhotos(Array.from(document.querySelectorAll('#infoSections .acc-card')).map(card => ({
+    persona: card.dataset.persona === 'true', title: infoCardTitle(card),
+    content: card.querySelector('textarea').value, photos: card._photos })));
+}
+
+// items：畫面順序的段落 { persona, title, content, photos }
+function buildInfoPhotos(items) {
+  const counts = {};
+  const out = [];
+  items.forEach(s => {
+    const nth = s.persona ? 0 : (counts[s.title] = (counts[s.title] || 0) + 1) - 1;
+    String(s.content || '').split('\n').forEach(line => {
+      const t = infoHeadingTitle(line);
+      if (t !== null) counts[t] = (counts[t] || 0) + 1;
+    });
+    const photos = (s.photos || []).map(p => ({ url: p.url, caption: String(p.caption || '').trim() }));
+    if (!photos.length) return;
+    out.push(s.persona ? { persona: true, photos } : { title: s.title, nth, photos });
+  });
+  return out;
+}
+
+function infoCardTitle(card) {
+  const input = card.querySelector('.acc-title-input');
+  return card.dataset.persona === 'true' || !input ? card._info.title : (input.value.trim() || card._info.title);
+}
+
+function openInfoCard(card) {
+  const body = card.querySelector('.acc-body');
+  if (!body.classList.contains('open')) toggleSectionCard(card);
+}
+
+function infoUploadsInFlight() {
+  return Array.from(document.querySelectorAll('#infoSections .acc-card')).reduce((n, c) => n + (c._uploads || 0), 0);
+}
+
+function renderInfoPhotos(card) {
+  const photos = card._photos, n = photos.length;
+  card.querySelector('.ph-count').textContent = n;
+  card.querySelector('.ph-badge').textContent = n ? '📷 ' + n : '';
+  card.querySelector('.ph-list').innerHTML = photos.map((p, i) => `
+    <div class="img-item">
+      <span class="img-no">${i + 1}</span>
+      <img src="${escHtml(p.url)}" alt="照片 ${i + 1}" />
+      <input type="text" class="ph-caption${p.caption.trim() ? '' : ' missing'}" maxlength="${MAX_PHOTO_CAPTION}"
+             placeholder="簡短說明，例如：大象廳照片" value="${escHtml(p.caption)}" oninput="setInfoPhotoCaption(this, ${i})" />
+      <div class="move-btns">
+        <button type="button" class="move-btn" title="上移" onclick="moveInfoPhoto(this, ${i}, -1)" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button type="button" class="move-btn" title="下移" onclick="moveInfoPhoto(this, ${i}, 1)" ${i === n - 1 ? 'disabled' : ''}>↓</button>
+        <button type="button" class="move-btn" title="刪除這張" onclick="removeInfoPhoto(this, ${i})">✕</button>
+      </div>
+    </div>`).join('');
+  const full = n + (card._uploads || 0) >= MAX_SECTION_PHOTOS;
+  card.querySelector('.ph-file').disabled = full;
+  card.querySelector('.ph-url-btn').disabled = full;
+}
+
+function setInfoPhotoCaption(input, i) {
+  const card = input.closest('.acc-card');
+  card._photos[i].caption = input.value;
+  input.classList.toggle('missing', !input.value.trim());
+}
+
+function moveInfoPhoto(btn, i, delta) {
+  const card = btn.closest('.acc-card');
+  const j = i + delta;
+  if (j < 0 || j >= card._photos.length) return;
+  [card._photos[i], card._photos[j]] = [card._photos[j], card._photos[i]];
+  renderInfoPhotos(card);
+  markInfoDirty();
+}
+
+function removeInfoPhoto(btn, i) {
+  const card = btn.closest('.acc-card');
+  card._photos.splice(i, 1);
+  renderInfoPhotos(card);
+  card.querySelector('.ph-status').textContent = '已移除，按「儲存餐廳資料」後生效（照片檔不會刪除）';
+  markInfoDirty();
+}
+
+// 貼上網址加入這個段落；回傳是否成功（沒有輸入也算成功）
+function addInfoPhotoUrl(card) {
+  const input = card.querySelector('.ph-url');
+  const status = card.querySelector('.ph-status');
+  const url = input.value.trim();
+  if (!url) return true;
+  if (!/^https:\/\/\S+$/i.test(url)) { status.textContent = '❌ 照片網址要以 https:// 開頭（LINE 只接受 https）'; return false; }
+  if (card._photos.some(p => p.url === url)) { status.textContent = '❌ 這張照片已經在這個段落裡'; return false; }
+  if (card._photos.length + card._uploads >= MAX_SECTION_PHOTOS) { status.textContent = `❌ 一個段落最多 ${MAX_SECTION_PHOTOS} 張照片，請先刪除再加入`; return false; }
+  card._photos.push({ url, caption: '' });
+  input.value = '';
+  status.textContent = '✅ 已加入，請填寫說明，按「儲存餐廳資料」後生效';
+  renderInfoPhotos(card);
+  markInfoDirty();
+  const caps = card.querySelectorAll('.ph-caption');
+  if (caps.length) caps[caps.length - 1].focus();
+  return true;
+}
+
+// 與關鍵字規則相同：可一次選多張，依選擇順序逐張上傳、接在這個段落的照片後面
+async function handleInfoUpload(e) {
+  const input = e.target;
+  const card = input.closest('.acc-card');
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if (!files.length) return;
+  const status = card.querySelector('.ph-status');
+  const room = MAX_SECTION_PHOTOS - card._photos.length - card._uploads;
+  if (room <= 0) { status.textContent = `❌ 一個段落最多 ${MAX_SECTION_PHOTOS} 張照片，請先刪除再上傳`; return; }
+  const batch = files.slice(0, room);
+  const skipped = files.length - batch.length;
+  card._uploads += batch.length;
+  renderInfoPhotos(card);
+  markInfoDirty();
+  let ok = 0;
+  const failed = [];
+  for (const [k, file] of batch.entries()) {
+    if (!card.isConnected) return;   // 已重新整理或刪除段落：結果不加到任何段落
+    status.textContent = `上傳中 ${k + 1}/${batch.length}...`;
+    let data = null;
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const r = await fetch('/admin/upload', { method: 'POST', headers: { 'X-Admin-Password': pw }, body: form });
+      data = await r.json();
+    } catch (err) { data = null; }
+    if (!card.isConnected) return;
+    card._uploads--;
+    if (data && data.url && !card._photos.some(p => p.url === data.url) && card._photos.length < MAX_SECTION_PHOTOS) {
+      card._photos.push({ url: data.url, caption: '' });
+      ok++;
+    } else {
+      failed.push(file.name + (data && data.error ? '（' + data.error + '）' : ''));
+    }
+    renderInfoPhotos(card);
+  }
+  const msgs = [];
+  if (ok) msgs.push(`✅ 上傳 ${ok} 張，請替每張照片寫說明，按「儲存餐廳資料」後生效`);
+  if (failed.length) msgs.push('❌ 上傳失敗：' + failed.join('、'));
+  if (skipped) msgs.push(`⚠️ 超過 ${MAX_SECTION_PHOTOS} 張上限，略過 ${skipped} 張`);
+  status.textContent = msgs.join('；');
+  const empty = card.querySelector('.ph-caption.missing');
+  if (empty) empty.focus();
+}
+
+// 刪除段落：按「儲存餐廳資料」後段落文字與它的照片設定一起移除；伺服器上的照片檔不刪
+function deleteInfoSection(btn) {
+  const card = btn.closest('.acc-card');
+  const n = card._photos.length;
+  if (!confirm('確定刪除「' + infoCardTitle(card) + '」這個段落？' + (n ? `段落裡的 ${n} 張照片也會從設定移除（照片檔不會刪除）。` : '')
+               + '按「儲存餐廳資料」後才會生效。')) return;
+  card.remove();
+  updateInfoMoveButtons();
+  markInfoDirty();
 }
 
 function escHtml(str) {

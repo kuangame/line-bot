@@ -231,7 +231,7 @@ class LLMTestBase(unittest.TestCase):
         self.assertEqual(reply, "您好！我是象象～")
         body = self.claude_body()
         self.assertEqual(ANTH["requests"][-1]["path"], "/v1/messages")
-        self.assertEqual(body["system"], expected)
+        self.assertEqual(main.system_text(body["system"]), expected)
         self.assertEqual(body["messages"], [{"role": "user", "content": USER_MSG}])
         # MiniMax（Claude 失敗時）：system 訊息內容相同
         ANTH["script"].append("401")
@@ -312,7 +312,7 @@ class ReloadAndAdminTests(LLMTestBase):
         self.assertEqual(self.net.puts, [], "儲存不可推送 GitHub")
         self.assertEqual(main._config_source, "volume")
         self.ask()
-        self.assertEqual(self.claude_body()["system"], "後台新版：營業到 22:00")
+        self.assertEqual(main.system_text(self.claude_body()["system"]), "後台新版：營業到 22:00")
 
     def test_admin_save_without_volume_reports_not_connected(self):
         main.ADMIN_PASSWORD = "test-admin-pw"
@@ -346,7 +346,7 @@ class ReloadAndAdminTests(LLMTestBase):
             r = TestClient(main.app).post("/admin/reload", headers={"X-Admin-Password": "test-admin-pw"})
         self.assertEqual(r.json(), {"ok": True, "source": "github"})
         self.ask()
-        self.assertEqual(self.claude_body()["system"], REMOTE_CFG["restaurant_info"])
+        self.assertEqual(main.system_text(self.claude_body()["system"]), REMOTE_CFG["restaurant_info"])
 
     def test_limited_remote_retry_after_local_fallback(self):
         self.net.github_auth = ConnectionError("down")
@@ -363,7 +363,7 @@ class ReloadAndAdminTests(LLMTestBase):
             main.maybe_retry_remote_config()
         self.assertEqual(main._config_source, "github")
         self.ask()
-        self.assertEqual(self.claude_body()["system"], REMOTE_CFG["restaurant_info"])
+        self.assertEqual(main.system_text(self.claude_body()["system"]), REMOTE_CFG["restaurant_info"])
 
     def test_no_retry_after_admin_edit(self):
         main._config = {"restaurant_info": "後台", "keyword_replies": []}
@@ -475,7 +475,7 @@ class FallbackTests(LLMTestBase):
         with contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(main.process_buffered("U1"))
         self.assertEqual(sent[0][0]["text"], "您好！我是象象～")
-        self.assertEqual(self.claude_body()["system"], self.local_cfg["restaurant_info"])
+        self.assertEqual(main.system_text(self.claude_body()["system"]), self.local_cfg["restaurant_info"])
 
 
 if __name__ == "__main__":

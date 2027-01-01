@@ -293,7 +293,7 @@ class ConfigStorageTests(base.LLMTestBase):
         self.assertEqual(self.net.gets, [])
         self.assertEqual(self.read_cfg(), edited)
         self.ask()
-        self.assertEqual(self.claude_body()["system"], edited["restaurant_info"])
+        self.assertEqual(main.system_text(self.claude_body()["system"]), edited["restaurant_info"])
 
     def test_reload_corrupt_or_missing_keeps_current(self):
         self.use_volume()
@@ -336,7 +336,7 @@ class ConfigStorageTests(base.LLMTestBase):
         self.assertTrue(vs[0]["current"])
         self.assertTrue(vs[0]["message"].startswith("還原"))
         self.ask()
-        self.assertEqual(self.claude_body()["system"], "第 0 版")
+        self.assertEqual(main.system_text(self.claude_body()["system"]), "第 0 版")
         self.assert_no_github_writes()
 
     def test_versions_show_latest_20_and_keep_old_files(self):
