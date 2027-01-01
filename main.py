@@ -2434,6 +2434,13 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     schedule_summary(user_id)
 
 # ── Webhook ───────────────────────────────────────────────────────
+GROUP_SOURCE_TYPES = ("group", "room")
+
+def is_group_event(event) -> bool:
+    """LINE 群組（group）或多人聊天（room）的事件；可能沒有 userId，不可假設欄位存在。"""
+    source = event.get("source") if isinstance(event, dict) else None
+    return isinstance(source, dict) and source.get("type") in GROUP_SOURCE_TYPES
+
 @app.post("/webhook")
 async def webhook(request: Request):
     signature = request.headers.get("X-Line-Signature", "")
@@ -2444,6 +2451,10 @@ async def webhook(request: Request):
 
     events = json.loads(body).get("events", [])
     for event in events:
+        if is_group_event(event):
+            # 群組與多人聊天：象象完全不回，也不記錄、不影響任何客人的對話與緩衝
+            continue
+
         if event["type"] != "message" or event["message"]["type"] != "text":
             continue
 
