@@ -328,9 +328,11 @@ class ConfigStorageTests(base.LLMTestBase):
         oldest = vs[-1]["id"]
         r = self.call("post", f"/admin/versions/{oldest}/restore", headers=HDR).json()
         self.assertTrue(r["ok"])
-        self.assertEqual(r["config"], cfgs[0])
-        self.assertEqual(self.read_cfg(), cfgs[0])
-        self.assertEqual(main._config, cfgs[0])
+        # 保留的關鍵字資料一直沿用伺服器上的版本，還原的回應也原樣帶著它（向後相容）
+        expected = {**cfgs[0], "keyword_replies": VOLUME_CFG["keyword_replies"]}
+        self.assertEqual(r["config"], expected)
+        self.assertEqual(self.read_cfg(), expected)
+        self.assertEqual(main._config, expected)
         self.assertEqual(len(self.version_files()), 4, "還原也留備份，舊備份不刪")
         vs = self.versions()
         self.assertTrue(vs[0]["current"])
@@ -445,13 +447,12 @@ class ConfigStorageTests(base.LLMTestBase):
         self.assertEqual(self.call("get", "/images/x.png").status_code, 404)
         self.assert_no_github_writes()
 
-    def test_existing_github_image_urls_still_work(self):
+    def test_existing_keyword_image_urls_kept_in_config(self):
         self.use_volume()
         self.write_cfg(VOLUME_CFG)
         self.init()
         url = VOLUME_CFG["keyword_replies"][0]["image_url"]
-        self.assertEqual(main.find_images_in_text("這是菜單"), [url])
-        self.assertTrue(self.save(VOLUME_CFG).json()["ok"])
+        self.assertTrue(self.save({"restaurant_info": "改過"}).json()["ok"])
         self.assertEqual(self.read_cfg()["keyword_replies"][0]["image_url"], url)
 
     # ── 沒有 volume ─────────────────────────────────────────────
@@ -480,12 +481,8 @@ class ConfigStorageTests(base.LLMTestBase):
         self.assertIn("r && r.error ? fallback + '：' + r.error", html)
         self.assertIn("data && data.error ? '（' + data.error + '）'", html)   # 上傳失敗顯示伺服器原因
         self.assertIn("'還原失敗：' + r.error", html)
-        for fn in ("saveRules", "saveInfo"):
-            body = html.split(f"function {fn}(")[1].split("\nfunction ")[0]
-            self.assertIn("saveFailed(r,", body, fn)
-        for fn in ("saveRule", "deleteRule", "moveRule"):   # 關鍵字的儲存都經過 saveRules
-            body = html.split(f"function {fn}(")[1].split("\nfunction ")[0]
-            self.assertIn("saveRules(", body, fn)
+        body = html.split("function saveInfo(")[1].split("\nfunction ")[0]
+        self.assertIn("saveFailed(r,", body)
 
     # ── 不把私人資料放進設定 ────────────────────────────────────
     def test_private_data_not_in_config_or_images(self):

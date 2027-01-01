@@ -14,11 +14,11 @@ import unittest
 
 try:
     import test_llm as base
-    import test_multi_images as mi
+    import test_keyword_removal as mi
     import test_admin_sorting as adm
 except ImportError:
     from tests import test_llm as base
-    from tests import test_multi_images as mi
+    from tests import test_keyword_removal as mi
     from tests import test_admin_sorting as adm
 
 main = base.main
@@ -34,6 +34,7 @@ PHOTOS = [
     {"title": "場地", "nth": 1, "photos": [{"url": U[3], "caption": "龍鳳廳照片"}]},
 ]
 CFG = {"restaurant_info": INFO, "keyword_replies": [], "info_photos": PHOTOS}
+LEGACY_CFG = {k: v for k, v in mi.OLD_CFG.items() if k != "info_photos"}   # v1.11.0 以前：沒有段落照片欄位
 
 
 def catalog_urls():
@@ -266,23 +267,22 @@ class ReplyTests(_Base):
         self.assertEqual(msgs[0]["type"], "text")
         self.assertEqual(len(self.assistant_records()[-1]["photos"]), 4, "只記錄真的有傳出的照片")
 
-    def test_merged_with_keyword_photos_deduped_and_capped(self):
+    def test_old_keyword_rule_photos_not_added(self):
+        """v1.13.0：保留在設定裡的關鍵字規則不再附照片，只傳標記的段落照片。"""
         main._config["keyword_replies"] = [
             {"keywords": ["大象廳"], "message_type": "image", "text": "", "image_urls": [U[1], U[9]]},
             {"keywords": ["停車場"], "message_type": "image", "text": "", "image_urls": [U[10], U[11]]},
         ]
         self.claude_says("大象廳在一樓，停車場在後面 [[圖:p3]][[圖:p2]]")
         msgs = self.chat("大象廳")
-        self.assertEqual(len(msgs), 5)
-        # 先放標記的照片，再放關鍵字照片；U[1] 兩邊都有只傳一次；超過 4 張的不傳
-        self.assertEqual(self.image_urls(msgs), [U[2], U[1], U[9], U[10]])
+        self.assertEqual(self.image_urls(msgs), [U[2], U[1]])
         self.assertEqual(msgs[0]["text"], "大象廳在一樓，停車場在後面")
 
-    def test_keyword_text_rule_markers(self):
+    def test_old_keyword_text_rule_not_used(self):
         main._config["keyword_replies"] = [{"keywords": ["包廂"], "message_type": "text", "text": "包廂介紹[[圖:p4]]"}]
+        self.claude_says("我們有包廂")
         msgs = self.chat("有包廂嗎")
-        self.assertEqual(msgs[0]["text"], "包廂介紹")
-        self.assertEqual(self.image_urls(msgs), [U[3]])
+        self.assertEqual(msgs, [{"type": "text", "text": "我們有包廂"}])
 
     def test_handoff_detected_on_cleaned_text(self):
         self.claude_says("這個問題我幫您轉交[[圖:p2]]給專人處理，請稍候")
@@ -319,7 +319,7 @@ class AdminSaveTests(_Base):
     def setUp(self):
         super().setUp()
         self.use_volume()
-        self.write_cfg({**mi.OLD_CFG, "restaurant_info": INFO})
+        self.write_cfg({**LEGACY_CFG, "restaurant_info": INFO})
         self.init()
 
     def save_info(self, text, photos):
@@ -379,25 +379,23 @@ class AdminSaveTests(_Base):
             self.assertIn(msg, r.json()["error"])
         self.assertEqual(self.read_cfg(), before)
 
-    def test_keyword_save_keeps_photos_and_info_save_keeps_rules(self):
+    def test_old_page_save_keeps_photos_and_info_save_keeps_rules(self):
         self.save_info(INFO, PHOTOS)
-        # 後台新版頁面存關鍵字規則：送出的 config 帶著目前的照片
+        rules = self.read_cfg()["keyword_replies"]
+        self.assertEqual(rules, LEGACY_CFG["keyword_replies"])
+        # 舊版（快取）頁面：沒有 info_photos 欄位、還帶著改過的關鍵字規則 → 照片與規則都沿用伺服器目前的版本
         cfg = self.call("get", "/admin/config", headers=HDR).json()
-        cfg["keyword_replies"].append({"id": "n", "keywords": ["新"], "message_type": "text", "text": "新規則"})
-        self.assertTrue(self.save(cfg).json()["ok"])
-        self.assertEqual(self.read_cfg()["info_photos"], PHOTOS)
-        # 舊版頁面（沒有 info_photos 欄位）存關鍵字規則：照片沿用伺服器目前的版本
         old_page = {k: v for k, v in cfg.items() if k != "info_photos"}
-        old_page["keyword_replies"] = old_page["keyword_replies"][:1]
+        old_page["keyword_replies"] = rules[:1]
         self.assertTrue(self.save(old_page).json()["ok"])
         self.assertEqual(self.read_cfg()["info_photos"], PHOTOS)
-        self.assertEqual(len(self.read_cfg()["keyword_replies"]), 1)
+        self.assertEqual(self.read_cfg()["keyword_replies"], rules)
         # 圖文選單略過文字
         r = self.call("post", "/admin/rich-menu-skip", json={"text": "看菜單"}, headers=HDR)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.read_cfg()["info_photos"], PHOTOS)
-        # 反過來：儲存餐廳資料不動關鍵字規則與略過清單
-        rules, skip = self.read_cfg()["keyword_replies"], self.read_cfg()["rich_menu_skip"]
+        # 儲存餐廳資料不動保留的關鍵字規則與略過清單
+        skip = self.read_cfg()["rich_menu_skip"]
         self.assertTrue(self.save_info(INFO + "\n## 新段落\n內容", PHOTOS[:1])["ok"])
         self.assertEqual(self.read_cfg()["keyword_replies"], rules)
         self.assertEqual(self.read_cfg()["rich_menu_skip"], skip)
@@ -422,13 +420,13 @@ class AdminSaveTests(_Base):
         # 還原到 v1.11.0 以前（沒有照片欄位）的舊備份：照片跟著回到那個版本（沒有照片），備份檔本身不改
         legacy = os.path.join(self.versions_dir, "20261231T000000000000Z.json")
         with open(legacy, "w", encoding="utf-8") as f:
-            json.dump({"saved_at": "2026-12-31T00:00:00Z", "message": "舊版", "config": mi.OLD_CFG}, f, ensure_ascii=False)
+            json.dump({"saved_at": "2026-12-31T00:00:00Z", "message": "舊版", "config": LEGACY_CFG}, f, ensure_ascii=False)
         with open(legacy, "rb") as f:
             raw = f.read()
         r = self.call("post", "/admin/versions/20261231T000000000000Z/restore", headers=HDR).json()
         self.assertTrue(r["ok"])
         self.assertEqual(main.info_photo_catalog(), [])
-        self.assertEqual(self.read_cfg()["restaurant_info"], mi.OLD_CFG["restaurant_info"])
+        self.assertEqual(self.read_cfg()["restaurant_info"], LEGACY_CFG["restaurant_info"])
         with open(legacy, "rb") as f:
             self.assertEqual(f.read(), raw)
 

@@ -819,8 +819,8 @@ class MemoryAdminPageTests(unittest.TestCase):
     def test_tab_markup(self):
         self.assertIn("switchTab('memory')\">對話記憶</div>", self.page)
         tabs = re.findall(r"switchTab\('(\w+)'\)\">", self.page)
-        self.assertEqual(tabs, ['keywords', 'info', 'humans', 'muted', 'memory', 'richmenu', 'versions'])
-        self.assertIn("names = ['keywords','info','humans','muted','memory','richmenu','versions']", self.script)
+        self.assertEqual(tabs, ['info', 'humans', 'muted', 'memory', 'richmenu', 'versions'])
+        self.assertIn("names = ['info','humans','muted','memory','richmenu','versions']", self.script)
         self.assertIn("if (name === 'memory') loadMemory();", self.func("switchTab"))
         tab = self.page.split('id="tab-memory"')[1].split('id="tab-richmenu"')[0]
         for needle in ('id="memoryList"', 'id="memoryFilter"', 'id="memoryStorageWarn"', "loadMemory()"):

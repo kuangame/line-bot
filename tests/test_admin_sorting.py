@@ -1,4 +1,4 @@
-"""v1.11.0 後台前端：餐廳資料段落排序、關鍵字規則排序、多張照片編輯的測試。
+"""後台前端：餐廳資料段落解析與排序、儲存失敗處理的測試（v1.13.0 起關鍵字規則的編輯介面已移除）。
 
 後台 JavaScript 從 ADMIN_HTML 取出，用 node 的 vm 搭配假的 document / fetch 執行，
 不開瀏覽器、不連任何網路。沒有 node 時略過（語法檢查也一樣）。
@@ -153,10 +153,7 @@ class InfoParserTests(AdminJsBase):
 
 # ── 前端行為（假 DOM） ───────────────────────────────────────────
 SETUP = """
-config = { restaurant_info: 'SERVER_INFO', keyword_replies: [
-  { id: 'a', keywords: ['12880'], message_type: 'image', text: '', image_urls: ['https://x/1.jpg'], note: 'keep' },
-  { id: 'b', keywords: ['14880'], message_type: 'image', text: '', image_url: 'https://x/old.jpg' },
-  { id: 'c', keywords: ['停車'], message_type: 'text', text: '後面' } ] };
+config = { restaurant_info: 'SERVER_INFO', info_photos: [] };
 const SERVER = JSON.parse(JSON.stringify(config));
 const posts = [];
 let infoRenders = 0;
@@ -165,160 +162,33 @@ const flush = () => new Promise(r => setTimeout(r, 0));
 """
 
 
-class KeywordOrderJsTests(AdminJsBase):
-    def test_move_success_keeps_unsaved_info(self):
-        out = self.run_js(SETUP + """
-            setInfoDirty(true);
-            api = (p, m, b) => { if (m === 'POST') { posts.push(JSON.parse(JSON.stringify(b))); return Promise.resolve({ ok: true }); }
-                                 return Promise.resolve(SERVER); };
-            moveRule(2, -1);
-            moveRule(1, -1);   // 儲存中：忽略
-            await flush(); await flush();
-            return { posts, ids: config.keyword_replies.map(r => r.id), infoRenders, infoDirty };""")
-        self.assertEqual(len(out["posts"]), 1)
-        self.assertEqual([r["id"] for r in out["posts"][0]["keyword_replies"]], ["a", "c", "b"])
-        self.assertEqual(out["posts"][0]["restaurant_info"], "SERVER_INFO")   # 不會帶走畫面上未儲存的餐廳資料
-        self.assertEqual(out["ids"], ["a", "c", "b"])
-        self.assertEqual(out["infoRenders"], 0)
-        self.assertTrue(out["infoDirty"])
-
-    def test_move_failure_reverts_and_syncs(self):
-        out = self.run_js(SETUP + """
-            setInfoDirty(true);
-            let gets = 0;
-            api = (p, m, b) => { if (m === 'POST') return Promise.resolve({ ok: false, error: '寫入失敗' });
-                                 gets++; return Promise.resolve(SERVER); };
-            moveRule(0, 1);
-            await flush(); await flush(); await flush();
-            return { ids: config.keyword_replies.map(r => r.id), gets, infoRenders, infoDirty, saving: configSaving };""")
-        self.assertEqual(out["ids"], ["a", "b", "c"])
-        self.assertEqual(out["gets"], 1, "失敗後與伺服器同步")
-        self.assertEqual(out["infoRenders"], 0)
-        self.assertTrue(out["infoDirty"])
-        self.assertFalse(out["saving"])
-
-    def test_move_network_error_reverts(self):
-        out = self.run_js(SETUP + """
-            api = (p, m) => m === 'POST' ? Promise.reject(new Error('offline')) : Promise.reject(new Error('offline'));
-            moveRule(1, 1);
-            await flush(); await flush();
-            return config.keyword_replies.map(r => r.id);""")
-        self.assertEqual(out, ["a", "b", "c"])
-
+class InfoSaveJsTests(AdminJsBase):
     def test_info_save_failure_keeps_screen(self):
         out = self.run_js(SETUP + """
             setInfoDirty(true);
+            let gets = 0;
             api = (p, m, b) => { if (m === 'POST') { posts.push(b); return Promise.resolve({ ok: false, error: 'x' }); }
-                                 return Promise.resolve(SERVER); };
+                                 gets++; return Promise.resolve(SERVER); };
             saveInfo();
-            await flush(); await flush();
-            return { infoRenders, infoDirty, note: els.infoUnsaved.textContent, ids: posts[0].keyword_replies.map(r => r.id) };""")
+            await flush(); await flush(); await flush();
+            return { infoRenders, infoDirty, note: els.infoUnsaved.textContent, posts: posts.length, gets,
+                     saving: configSaving, btn: els.saveInfoBtn.disabled };""")
         self.assertEqual(out["infoRenders"], 0)
         self.assertTrue(out["infoDirty"])
         self.assertIn("儲存失敗", out["note"])
-        self.assertEqual(out["ids"], ["a", "b", "c"])
+        self.assertEqual(out["posts"], 1)
+        self.assertEqual(out["gets"], 1, "失敗後與伺服器同步")
+        self.assertFalse(out["saving"])
+        self.assertFalse(out["btn"])
 
-
-class PhotoEditorJsTests(AdminJsBase):
-    def test_old_rule_opens_with_one_photo_and_saves_list(self):
+    def test_info_save_network_error_releases_lock(self):
         out = self.run_js(SETUP + """
-            api = (p, m, b) => { if (m === 'POST') { posts.push(JSON.parse(JSON.stringify(b))); return Promise.resolve({ ok: true }); }
-                                 return Promise.resolve(SERVER); };
-            editRule(1);
-            const opened = modalImages.slice();
-            els.fImageUrl.value = 'https://x/new.jpg';   // 貼了網址還沒按「加入網址」
-            els.fKeywords.value = '14880';
-            els.fType.value = 'image';
-            saveRule();
+            api = () => Promise.reject(new Error('offline'));
+            saveInfo();
             await flush(); await flush();
-            return { opened, rule: posts[0].keyword_replies[1] };""")
-        self.assertEqual(out["opened"], ["https://x/old.jpg"])
-        self.assertEqual(out["rule"]["image_urls"], ["https://x/old.jpg", "https://x/new.jpg"])
-        self.assertEqual(out["rule"]["image_url"], "https://x/old.jpg")
-        self.assertEqual(out["rule"]["id"], "b")
-
-    def test_edit_keeps_other_fields_and_order_changes(self):
-        out = self.run_js(SETUP + """
-            api = (p, m, b) => { if (m === 'POST') { posts.push(JSON.parse(JSON.stringify(b))); return Promise.resolve({ ok: true }); }
-                                 return Promise.resolve(SERVER); };
-            editRule(0);
-            modalImages.push('https://x/2.jpg', 'https://x/3.jpg');
-            moveImage(2, -1);
-            removeImage(0);
-            els.fKeywords.value = '12880';
-            els.fType.value = 'image';
-            saveRule();
-            await flush(); await flush();
-            return posts[0].keyword_replies[0];""")
-        self.assertEqual(out["image_urls"], ["https://x/3.jpg", "https://x/2.jpg"])
-        self.assertEqual(out["note"], "keep")
-
-    def test_url_checks_and_limit(self):
-        out = self.run_js(SETUP + """
-            editRule(0);
-            const res = [];
-            for (const u of ['http://x/a.jpg', 'https://x/1.jpg', 'https://x/2.jpg', 'https://x/3.jpg', 'https://x/4.jpg', 'https://x/5.jpg', 'https://x/6.jpg']) {
-              els.fImageUrl.value = u; res.push(addImageUrl());
-            }
-            return { res, n: modalImages.length, full: els.fImageFile.disabled, status: els.uploadStatus.textContent };""")
-        self.assertEqual(out["res"], [False, False, True, True, True, True, False])
-        self.assertEqual(out["n"], 5)
-        self.assertTrue(out["full"])
-        self.assertIn("最多 5 張", out["status"])
-
-    def test_multi_upload_respects_limit(self):
-        out = self.run_js(SETUP + """
-            let k = 0;
-            fetch = () => Promise.resolve({ json: () => Promise.resolve({ ok: true, url: 'https://x/u' + (++k) + '.jpg' }) });
-            editRule(0);
-            modalImages.push('https://x/2.jpg', 'https://x/3.jpg');
-            await handleUpload({ target: { files: [{ name: 'a.jpg' }, { name: 'a.jpg' }, { name: 'c.jpg' }, { name: 'd.jpg' }], value: '' } });
-            return { imgs: modalImages, status: els.uploadStatus.textContent, uploads: k };""")
-        self.assertEqual(out["imgs"], ["https://x/1.jpg", "https://x/2.jpg", "https://x/3.jpg", "https://x/u1.jpg", "https://x/u2.jpg"])
-        self.assertEqual(out["uploads"], 2)
-        self.assertIn("略過 2 張", out["status"])
-        self.assertIn("不會互相覆蓋", out["status"])
-
-    def test_upload_after_cancel_not_added_to_other_rule(self):
-        out = self.run_js(SETUP + """
-            let resolveUpload;
-            fetch = () => new Promise(r => { resolveUpload = r; });
-            editRule(0);
-            const p = handleUpload({ target: { files: [{ name: 'late.jpg' }], value: '' } });
-            await flush();
-            closeModal();
-            editRule(2);   // 改編輯別條規則
-            resolveUpload({ json: () => Promise.resolve({ ok: true, url: 'https://x/late.jpg' }) });
-            await p; await flush();
-            return { imgs: modalImages, rules: config.keyword_replies };""")
-        self.assertEqual(out["imgs"], [])
-        self.assertNotIn("late.jpg", json.dumps(out["rules"]))
-
-    def test_upload_failure_adds_nothing(self):
-        out = self.run_js(SETUP + """
-            let n = 0;
-            fetch = () => (++n === 1 ? Promise.reject(new Error('offline'))
-                                     : Promise.resolve({ json: () => Promise.resolve({ ok: false, error: '檔案不是圖片' }) }));
-            editRule(0);
-            await handleUpload({ target: { files: [{ name: 'a.jpg' }, { name: 'b.txt' }], value: '' } });
-            return { imgs: modalImages, status: els.uploadStatus.textContent, inflight: uploadsInFlight };""")
-        self.assertEqual(out["imgs"], ["https://x/1.jpg"])
-        self.assertIn("上傳失敗", out["status"])
-        self.assertIn("檔案不是圖片", out["status"])
-        self.assertEqual(out["inflight"], 0)
-
-    def test_save_blocked_while_uploading(self):
-        out = self.run_js(SETUP + """
-            fetch = () => new Promise(() => {});
-            api = (p, m, b) => { posts.push(b); return Promise.resolve({ ok: true }); };
-            editRule(0);
-            handleUpload({ target: { files: [{ name: 'slow.jpg' }], value: '' } });
-            await flush();
-            els.fKeywords.value = '12880';
-            saveRule();
-            return { posts: posts.length, alerts };""")
-        self.assertEqual(out["posts"], 0)
-        self.assertIn("上傳中", out["alerts"][0])
+            return { saving: configSaving, infoDirty };""")
+        self.assertFalse(out["saving"])
+        self.assertTrue(out["infoDirty"])
 
 
 if __name__ == "__main__":

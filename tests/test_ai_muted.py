@@ -431,7 +431,7 @@ class AiMutedWebhookTests(AiMutedBase):
         self.assertFalse(main.is_human_mode(UID))
         self.assertEqual([r["role"] for r in self.history()], ["user"])   # 沒有捏造助理回覆
 
-    def test_added_during_keyword_and_error_paths(self):
+    def test_added_during_error_path(self):
         self.quiet(main.remove_ai_muted, UID)
 
         def failing_llm(msg, history=None, summary=""):
@@ -828,7 +828,7 @@ class AdminPageTests(unittest.TestCase):
 
     def test_tab_and_controls(self):
         self.assertIn("switchTab('muted')\">不由 AI 回覆</div>", self.page)
-        self.assertIn("names = ['keywords','info','humans','muted','memory','richmenu','versions']", self.script)
+        self.assertIn("names = ['info','humans','muted','memory','richmenu','versions']", self.script)
         tab = self.page.split('id="tab-muted"')[1].split('id="tab-versions"')[0]
         for needle in ('id="mutedUid"', 'id="mutedNote"', "addMutedFromForm()", 'id="mutedList"',
                        'id="mutedCandidates"', "loadMutedCandidates()", 'id="mutedStorageWarn"', "熟客／廠商／員工"):

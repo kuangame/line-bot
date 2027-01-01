@@ -152,7 +152,7 @@ class WebhookTests(RichMenuBase):
         main.ADMIN_USER_IDS = ["Uadmin-test"]
         main.ask_llm = lambda msg, history=None, summary="": self.llm_calls.append(msg) or am.HANDOFF
         self.set_skip("菜單", "我要找真人")
-        self.send_as(UID, "菜單")             # 關鍵字規則含圖片，也不送
+        self.send_as(UID, "菜單")             # 舊關鍵字規則含圖片，也不送
         self.send_as(UID, "我要找真人")
         self.assert_silent()
         self.assertFalse(main.is_human_mode(UID))
@@ -164,9 +164,9 @@ class WebhookTests(RichMenuBase):
         self.send_as(UID, "我想看菜單")
         self.assertEqual(main._pending_messages.get(UID), ["我想看菜單"])
         self.flush()
-        self.assertEqual(self.replies, [("reply-token-1", [
-            {"type": "text", "text": "這是我們的菜單"},
-            {"type": "image", "originalContentUrl": "https://img/menu.jpg", "previewImageUrl": "https://img/menu.jpg"}])])
+        # 關鍵字回覆已移除：交給 AI 回覆，不附舊關鍵字規則的照片
+        self.assertEqual(self.llm_calls, ["我想看菜單"])
+        self.assertEqual(self.replies, [("reply-token-1", [{"type": "text", "text": "AI 回覆"}])])
         self.assertIsNone(self.history()[0].get("rich_menu"))
 
     def test_other_messages_unchanged(self):
@@ -468,7 +468,7 @@ class AdminPageTests(unittest.TestCase):
 
     def test_tab_and_controls(self):
         self.assertIn("switchTab('richmenu')\">圖文選單略過文字</div>", self.page)
-        self.assertIn("names = ['keywords','info','humans','muted','memory','richmenu','versions']", self.script)
+        self.assertIn("names = ['info','humans','muted','memory','richmenu','versions']", self.script)
         self.assertIn("if (name === 'richmenu') loadRichMenuSkip();", self.func("switchTab"))
         tab = self.page.split('id="tab-richmenu"')[1].split('id="tab-versions"')[0]
         for needle in ('id="richMenuText"', 'id="richMenuNote"', 'maxlength="300"', 'maxlength="100"',

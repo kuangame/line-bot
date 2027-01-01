@@ -17,7 +17,7 @@ except ImportError:
 
 main = base.main
 CHANGELOG_FILE = base.REPO / "CHANGELOG.json"
-EXPECTED_VERSIONS = ["1.12.1", "1.12.0", "1.11.0", "1.10.1", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
+EXPECTED_VERSIONS = ["1.13.0", "1.12.1", "1.12.0", "1.11.0", "1.10.1", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
 
 
 def _ver(v: str) -> tuple:
@@ -44,12 +44,13 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual([e["version"] for e in self.entries], EXPECTED_VERSIONS)
         dates = {e["version"]: e["date"] for e in self.entries}
         self.assertEqual(dates["1.0.0"], "2026-06-05")
+        self.assertEqual(dates["1.13.0"], "2027-01-01")
         self.assertEqual(dates["1.12.1"], "2027-01-01")
         self.assertEqual(dates["1.12.0"], "2027-01-01")
         self.assertEqual(dates["1.11.0"], "2027-01-01")
         self.assertEqual(dates["1.10.1"], "2027-01-01")
         self.assertEqual(dates["1.10.0"], "2027-01-01")
-        for v in EXPECTED_VERSIONS[5:-1]:
+        for v in EXPECTED_VERSIONS[6:-1]:
             self.assertEqual(dates[v], "2026-12-31", v)
 
     def test_newest_first(self):
@@ -60,9 +61,15 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual(dates, sorted(dates, reverse=True))
 
     def test_latest_version(self):
-        self.assertEqual(self.entries[0]["version"], "1.12.1")
-        self.assertEqual(main.APP_VERSION, "1.12.1")
+        self.assertEqual(self.entries[0]["version"], "1.13.0")
+        self.assertEqual(main.APP_VERSION, "1.13.0")
         self.assertEqual(main.CHANGELOG, self.entries)
+        v1130 = "".join(self.entries[0]["items"])
+        for phrase in ("關鍵字回覆", "年節菜單", "餐廳資料", "4 張照片", "只傳一次", "沒有刪除", "保留",
+                       "還原設定備份", "照片檔全部保留", "固定在畫面最上面", "手機"):
+            self.assertIn(phrase, v1130)
+        self.assertNotRegex(v1130, r"keyword|sticky|z-index|\[\[")   # 白話說明，不放程式用語
+        self.entries = self.entries[1:]   # 以下檢查舊版本紀錄保留不變
         v1121 = "".join(self.entries[0]["items"])
         for phrase in ("餐廳資料", "人設與指示", "2027春節", "4 張照片", "只傳一次"):
             self.assertIn(phrase, v1121)
@@ -128,7 +135,7 @@ class VersionEndpointTests(unittest.TestCase):
     def test_root(self):
         r = self.client().get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.12.1"})
+        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.13.0"})
 
     def test_admin_page_shows_changelog(self):
         r = self.client().get("/admin")
@@ -136,8 +143,8 @@ class VersionEndpointTests(unittest.TestCase):
         page = r.text
         self.assertNotIn("__APP_VERSION__", page)
         self.assertNotIn("__CHANGELOG_HTML__", page)
-        self.assertIn('<span class="app-version">v1.12.1</span>', page)      # 頁首
-        self.assertIn("新象園 LINE Bot v1.12.1</footer>", page)              # 頁尾
+        self.assertIn('<span class="app-version">v1.13.0</span>', page)      # 頁首
+        self.assertIn("新象園 LINE Bot v1.13.0</footer>", page)              # 頁尾
         tab = page.split('id="tab-versions"')[1].split("</footer>")[0]
         # 更新紀錄在最上方，設定備份歷史是下面獨立的區塊
         self.assertLess(tab.index("應用程式更新紀錄"), tab.index("設定備份歷史"))

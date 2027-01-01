@@ -299,18 +299,33 @@ class HistoryTests(hm.HumanTakeoverTests):
         self.assertEqual(mm[1:], self._expected_menu_context())
         self.assertEqual(ANTH["requests"], [])
 
-    # ── 關鍵字 / 轉人工 / 錯誤 ──────────────────────────────────
-    def test_keyword_reply_recorded_and_images_kept(self):
+    # ── 舊關鍵字記錄 / 轉人工 / 錯誤 ──────────────────────────────
+    def test_keyword_message_goes_to_ai_without_rule_images(self):
+        """v1.13.0 起關鍵字回覆已移除：命中舊規則的訊息也交給 AI，不附規則照片。"""
         self.use_dir()
-        calls = self.spy_llm()
+        calls = self.spy_llm("菜單請參考官網")
         self.round("想看菜單")
-        self.assertEqual(calls, [])
+        self.assertEqual(len(calls), 1)
         h = self.hist()
-        self.assertEqual([(r["role"], r["content"]) for r in h], [("user", "想看菜單"), ("assistant", "這是我們的菜單")])
-        self.assertEqual(h[1]["source"], "keyword")
-        msgs = self.sent[-1][1]
-        self.assertEqual(msgs[0], {"type": "text", "text": "這是我們的菜單"})
-        self.assertEqual(msgs[1]["type"], "image")
+        self.assertEqual([(r["role"], r["content"]) for r in h], [("user", "想看菜單"), ("assistant", "菜單請參考官網")])
+        self.assertEqual(h[1]["source"], "llm")
+        self.assertEqual(self.sent[-1][1], [{"type": "text", "text": "菜單請參考官網"}])
+
+    def test_old_keyword_source_records_still_readable(self):
+        self.use_dir()
+        path = main._history_file(UID)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        old = [{"role": "user", "content": "想看菜單", "timestamp": 1.0},
+               {"role": "assistant", "content": "這是我們的菜單", "timestamp": 2.0, "source": "keyword"}]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in old))
+        h = self.hist()
+        self.assertEqual([(r["role"], r["content"], r.get("source")) for r in h],
+                         [("user", "想看菜單", None), ("assistant", "這是我們的菜單", "keyword")])
+        self.assertEqual(main.build_llm_messages(h, "還有別的嗎"),
+                         [{"role": "user", "content": "想看菜單"}, {"role": "assistant", "content": "這是我們的菜單"},
+                          {"role": "user", "content": "還有別的嗎"}])
+        self.assertIn("客服：這是我們的菜單", main._format_for_summary(h))
 
     def test_handoff_reply_recorded(self):
         self.use_dir()

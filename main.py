@@ -83,7 +83,7 @@ _user_profiles:    dict[str, str]       = {}   # {user_id: display_name} 快取
 LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"   # 隨部署一起的備援
 CONFIG_RETRY_INTERVAL = 60   # 秒；用本機備援時，收到訊息最快多久重試一次 GitHub
 
-_config: dict = {"restaurant_info": "", "keyword_replies": []}
+_config: dict = {"restaurant_info": ""}
 _config_sha: str = ""
 _config_source: str = "none"   # github / github-public / local / admin / none
 _config_last_remote_try: float = 0.0
@@ -137,7 +137,7 @@ def _load_local_config() -> dict | None:
 
 def _log_config_state(prefix: str = "[config]"):
     print(f"{prefix} source={_config_source} restaurant_info_chars={len(_config.get('restaurant_info') or '')} "
-          f"keyword_rules={len(_config.get('keyword_replies') or [])}")
+          f"archived_keyword_rules={len(_config.get('keyword_replies') or [])}")
 
 def load_config() -> bool:
     """GitHub 優先；失敗時保留已載入／後台編輯的設定，若還沒有任何客服資料才用本機 config.json。
@@ -1186,7 +1186,7 @@ def remove_takeover_record(user_id: str):
         _save_human_state()
 
 # ── 不由 AI 回覆名單（Railway Volume） ───────────────────────────
-# 名單內的使用者：AI、關鍵字、圖片、轉人工通知、限流警告都不回，/done 也解除不了，只能後台移除。
+# 名單內的使用者：AI、圖片、轉人工通知、限流警告都不回，/done 也解除不了，只能後台移除。
 # 訊息照樣記錄到對話歷史。名單只寫 volume 上的獨立 JSON 檔（另存一份 .bak 近期副本），
 # 絕不寫進 repo 的 config.json 或 GitHub；日誌只印路徑與筆數，不印 user ID、名稱或備註。
 AI_MUTED_FILENAME = "ai_muted.json"
@@ -2147,91 +2147,35 @@ def push_text(user_id: str, text: str):
     elif not resp.ok:
         print(f"[push_text ERROR] user={user_id} status={resp.status_code} body={resp.text}")
 
-# ── 關鍵字規則的照片清單 ──────────────────────────────────────────
-# 新格式：每條規則用 image_urls（照片清單，最多 5 張）。舊規則只有單一 image_url，讀取時自動當成
-# 一張照片的清單；image_urls 存在時以它為準（空清單代表照片都刪掉了，舊的 image_url 不會復活）。
-# 儲存時另外保留 image_url = 第一張，退回舊版程式時至少還有第一張照片。
+# ── 已停用的關鍵字回覆（v1.13.0 起只保留資料） ─────────────────────
+# 關鍵字回覆已移除：不再比對客人訊息，也不再掃描 AI 回覆文字附照片，照片只靠餐廳資料的 [[圖:id]] 標記。
+# 設定裡原本的 keyword_replies 原樣保留（不轉換、不刪除），退回舊版程式時規則仍在；
+# 後台儲存與還原備份一律沿用伺服器目前保存的這份資料，頁面送來的（可能過期）不採用。
+# GET /admin/config 與還原的回應仍原樣帶著這份資料（向後相容、方便確認資料還在），後台頁面不顯示。
+KEYWORD_REPLIES_KEY = "keyword_replies"
 LINE_REPLY_MAX_MESSAGES = 5   # LINE 一次回覆最多 5 則訊息
-MAX_IMAGES_PER_RULE = 5
 
-def rule_image_urls(rule: dict) -> list[str]:
-    """回傳規則的照片清單（去前後空白、略過空值與重複，保持順序）；不修改 rule。"""
-    if not isinstance(rule, dict):
-        return []
-    raw = rule.get("image_urls")
-    if not isinstance(raw, list):
-        raw = [rule.get("image_url")]
-    urls: list[str] = []
-    for u in raw:
-        if isinstance(u, str) and u.strip() and u.strip() not in urls:
-            urls.append(u.strip())
-    return urls
-
-def normalize_rule(rule):
-    """轉成新格式，其他欄位原樣保留；不是 dict 的項目原樣回傳。"""
-    if not isinstance(rule, dict):
-        return rule
-    urls = rule_image_urls(rule)
-    out = {**rule, "image_urls": urls}
-    if "image_url" in rule or urls:
-        out["image_url"] = urls[0] if urls else ""
+def keep_archived_keyword_replies(cfg: dict, fallback=None) -> dict:
+    """換成伺服器目前保存的 keyword_replies；伺服器沒有規則時才用 fallback（例如還原的備份）。
+    呼叫端須持有 _config_lock。回傳新的 dict，不修改傳入的資料。"""
+    out = {k: v for k, v in cfg.items() if k != KEYWORD_REPLIES_KEY}
+    current = _config.get(KEYWORD_REPLIES_KEY)
+    if isinstance(current, list) and current:
+        out[KEYWORD_REPLIES_KEY] = current
+    elif isinstance(fallback, list) and fallback:
+        out[KEYWORD_REPLIES_KEY] = fallback
+    elif KEYWORD_REPLIES_KEY in _config:
+        out[KEYWORD_REPLIES_KEY] = current
     return out
 
 def normalize_config(cfg: dict) -> dict:
-    """keyword_replies 每條規則都轉成 image_urls 清單、段落照片清掉格式不對的項目；其他欄位不動。回傳新的 dict。"""
+    """段落照片清掉格式不對的項目；其他欄位（包含保留的 keyword_replies）原樣不動。回傳新的 dict。"""
     if not isinstance(cfg, dict):
         return cfg
     out = dict(cfg)
-    if isinstance(cfg.get("keyword_replies"), list):
-        out["keyword_replies"] = [normalize_rule(r) for r in cfg["keyword_replies"]]
     if INFO_PHOTOS_KEY in cfg:
         out[INFO_PHOTOS_KEY] = normalize_info_photos(cfg[INFO_PHOTOS_KEY])
     return out
-
-def keyword_images_error(cfg: dict) -> str | None:
-    """後台儲存前檢查照片清單；格式不對或超過上限時回傳錯誤訊息。"""
-    for i, rule in enumerate(cfg.get("keyword_replies") or [], 1):
-        if not isinstance(rule, dict):
-            continue
-        urls = rule.get("image_urls")
-        if urls is None:
-            continue
-        if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
-            return f"第 {i} 條規則的照片格式不正確"
-        if len(rule_image_urls(rule)) > MAX_IMAGES_PER_RULE:
-            return f"第 {i} 條規則超過 {MAX_IMAGES_PER_RULE} 張照片（LINE 一次最多回覆 5 則訊息）"
-    return None
-
-# ── 關鍵字比對 ────────────────────────────────────────────────────
-def find_text_rule(user_msg: str) -> dict | None:
-    """找第一個有文字回覆的關鍵字規則。"""
-    msg_lower = user_msg.lower()
-    for rule in _config.get("keyword_replies", []):
-        if rule.get("message_type") not in ("text", "both"):
-            continue
-        if not rule.get("text"):
-            continue
-        for kw in rule.get("keywords", []):
-            if kw.lower() in msg_lower:
-                return rule
-    return None
-
-def find_images_in_text(text: str, limit: int = LINE_REPLY_MAX_MESSAGES - 1) -> list[str]:
-    """掃描任意文字，依規則順序找出所有命中關鍵字的照片（每條規則依序、跨規則去重，最多 limit 張）。
-    預設 limit 4：回覆固定有 1 則文字，LINE 一次最多 5 則。"""
-    text_lower = (text or "").lower()
-    found: list[str] = []
-    seen: set[str] = set()
-    for rule in _config.get("keyword_replies", []):
-        if not isinstance(rule, dict):
-            continue
-        urls = [u for u in rule_image_urls(rule) if u not in seen]
-        if not urls:
-            continue
-        if any(isinstance(kw, str) and kw and kw.lower() in text_lower for kw in rule.get("keywords", [])):
-            found.extend(urls)
-            seen.update(urls)
-    return found[:max(limit, 0)]
 
 def build_reply_messages(text: str, image_urls: list[str]) -> list[dict]:
     """組成單一次回覆：有文字時 1 則文字在前，照片依序接在後面，總共最多 5 則。"""
@@ -2495,9 +2439,11 @@ def remove_rich_menu_skip(text: str) -> dict:
     return {"removed": removed, "items": current, "saved": saved, "error": error}
 
 def _store_admin_config(cfg: dict) -> tuple[bool, str]:
-    """後台儲存餐廳資料／關鍵字：略過文字清單一律沿用伺服器目前的版本，不採用頁面送來的（可能過期）。"""
+    """後台儲存餐廳資料：略過文字清單與保留的關鍵字資料一律沿用伺服器目前的版本，不採用頁面送來的（可能過期）。"""
     with _config_lock:
-        cfg = normalize_config({k: v for k, v in cfg.items() if k != RICH_MENU_SKIP_KEY})
+        cfg = normalize_config({k: v for k, v in cfg.items() if k not in (RICH_MENU_SKIP_KEY, KEYWORD_REPLIES_KEY)})
+        if KEYWORD_REPLIES_KEY in _config:
+            cfg[KEYWORD_REPLIES_KEY] = _config[KEYWORD_REPLIES_KEY]
         # 舊版頁面送來的設定沒有段落照片欄位：沿用伺服器目前的照片，不因此清空
         if INFO_PHOTOS_KEY not in cfg and INFO_PHOTOS_KEY in _config:
             cfg[INFO_PHOTOS_KEY] = _config[INFO_PHOTOS_KEY]
@@ -2700,44 +2646,36 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     await asyncio.to_thread(append_history, user_id, "user", combined)
     await asyncio.to_thread(maybe_retry_remote_config)
 
-    # 文字：關鍵字優先，否則走 AI
-    text_rule = find_text_rule(combined)
-    source = "keyword"
-    photos: list[dict] = []
-    if text_rule:
-        reply_text_content, photos = resolve_reply_photos(text_rule["text"])
-    else:
-        source = "llm"
-        try:
-            reply_text_content = await asyncio.to_thread(ask_llm, combined, history, summary=summary)
-        except Exception as e:
-            print(f"[error] {e}")
-            error_reply = "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
-            await asyncio.to_thread(_deliver_unless_muted, user_id, (error_reply, "error"),
-                                    reply_text, reply_token, error_reply)
-            schedule_summary(user_id)
-            return
+    # 文字一律由 AI 回覆（關鍵字回覆已移除，不比對客人訊息）
+    source = "llm"
+    try:
+        reply_text_content = await asyncio.to_thread(ask_llm, combined, history, summary=summary)
+    except Exception as e:
+        print(f"[error] {e}")
+        error_reply = "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
+        await asyncio.to_thread(_deliver_unless_muted, user_id, (error_reply, "error"),
+                                reply_text, reply_token, error_reply)
+        schedule_summary(user_id)
+        return
 
-        # 段落照片標記：先移除（不論 Claude 或 MiniMax），之後的判斷、記錄、送出都用乾淨的文字
-        reply_text_content, photos = resolve_reply_photos(reply_text_content)
-        if not reply_text_content.strip():
-            reply_text_content = PHOTO_ONLY_REPLY if photos else FALLBACK_REPLY
-
-        HANDOFF_PHRASES = ["幫您轉交給專人", "轉交給專人處理"]
-        if any(p in reply_text_content for p in HANDOFF_PHRASES):
-            source = "handoff"
-            # AI 產生回覆期間可能被加入名單：轉人工與通知前再檢查一次
-            if await asyncio.to_thread(_handoff_unless_muted, user_id) and ADMIN_USER_IDS:
-                name = fetch_display_name(user_id) or "顧客"
-                msg = f"⚠️ {name} 需要真人服務\n\n最後訊息：{combined[:80]}\n\n請至後台處理：\nhttps://web-production-5c2ea.up.railway.app/admin"
-                for admin_id in ADMIN_USER_IDS:
-                    asyncio.create_task(asyncio.to_thread(_notify_admin_unless_muted, user_id, admin_id, msg))
-
+    # 段落照片標記：先移除（不論 Claude 或 MiniMax），之後的判斷、記錄、送出都用乾淨的文字
+    reply_text_content, photos = resolve_reply_photos(reply_text_content)
     if not reply_text_content.strip():
         reply_text_content = PHOTO_ONLY_REPLY if photos else FALLBACK_REPLY
-    # 圖片：先放回覆標記的段落照片（依標記順序），再掃描回覆文字附上命中關鍵字規則的照片；
-    # 兩者合併、同一張照片只傳一次，組合成單一次回覆：1 則文字 + 最多 4 張照片，共最多 5 則
-    image_urls = merge_reply_images([p["url"] for p in photos], find_images_in_text(reply_text_content))
+
+    HANDOFF_PHRASES = ["幫您轉交給專人", "轉交給專人處理"]
+    if any(p in reply_text_content for p in HANDOFF_PHRASES):
+        source = "handoff"
+        # AI 產生回覆期間可能被加入名單：轉人工與通知前再檢查一次
+        if await asyncio.to_thread(_handoff_unless_muted, user_id) and ADMIN_USER_IDS:
+            name = fetch_display_name(user_id) or "顧客"
+            msg = f"⚠️ {name} 需要真人服務\n\n最後訊息：{combined[:80]}\n\n請至後台處理：\nhttps://web-production-5c2ea.up.railway.app/admin"
+            for admin_id in ADMIN_USER_IDS:
+                asyncio.create_task(asyncio.to_thread(_notify_admin_unless_muted, user_id, admin_id, msg))
+
+    # 圖片：只有回覆標記的段落照片（依標記順序），不掃描回覆文字；
+    # 同一張照片只傳一次，組合成單一次回覆：1 則文字 + 最多 4 張照片，共最多 5 則
+    image_urls = merge_reply_images([p["url"] for p in photos])
     line_msgs = build_reply_messages(reply_text_content, image_urls)
     sent = [{"id": p["id"], "section": p["section"], "caption": p["caption"], "url": p["url"]}
             for p in photos if p["url"] in image_urls]
@@ -2834,7 +2772,7 @@ async def webhook(request: Request):
 @app.get("/admin/config")
 def api_get_config(request: Request):
     require_auth(request)
-    return normalize_config(_config)   # 舊規則的單一 image_url 轉成照片清單給後台
+    return normalize_config(_config)
 
 @app.post("/admin/config")
 async def api_update_config(request: Request):
@@ -2845,7 +2783,7 @@ async def api_update_config(request: Request):
         cfg = None
     if not _valid_config(cfg):
         return JSONResponse({"ok": False, "error": "設定格式不正確"}, status_code=400)
-    error = keyword_images_error(cfg) or info_photos_error(cfg)
+    error = info_photos_error(cfg)
     if error:
         return JSONResponse({"ok": False, "error": error}, status_code=400)
     ok, error = await asyncio.to_thread(_store_admin_config, cfg)
@@ -3134,9 +3072,12 @@ def api_restore_version(version_id: str, request: Request):
     data = _read_config_version(version_id)
     if data is None:
         return JSONResponse({"ok": False, "error": "找不到這個版本"}, status_code=404)
-    # 舊版備份的單一 image_url 還原時轉成照片清單；備份檔本身不改
-    ok, error = _store_config(normalize_config(data["config"]), f"還原：{data.get('message') or version_id}")
-    return {"ok": True, "config": _config} if ok else {"ok": False, "error": error}
+    # 保留的關鍵字資料沿用伺服器目前的版本（伺服器沒有時才用備份裡的），還原不會讓它消失；備份檔本身不改
+    with _config_lock:
+        backup = data["config"]
+        cfg = keep_archived_keyword_replies(normalize_config(backup), backup.get(KEYWORD_REPLIES_KEY))
+        ok, error = _store_config(cfg, f"還原：{data.get('message') or version_id}")
+    return {"ok": True, "config": normalize_config(_config)} if ok else {"ok": False, "error": error}
 
 # ── Admin 頁面 ────────────────────────────────────────────────────
 @app.get("/admin", response_class=HTMLResponse)
@@ -3183,7 +3124,9 @@ button:hover { opacity: .85; }
 .btn-sm { padding: 5px 12px; font-size: 12px; }
 .btn-outline { background: transparent; border: 1px solid #444; color: #ccc; }
 .btn-full { width: 100%; }
-header { background: #1a1a1a; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #222; position: sticky; top: 0; z-index: 10; }
+/* 頁首與分頁列一起固定在最上方；背景不透明、z-index 低於對話框（.overlay 50）與提示（.toast 200） */
+.topbar { position: sticky; top: 0; z-index: 20; background: #161616; box-shadow: 0 2px 8px rgba(0,0,0,.45); }
+header { background: #1a1a1a; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #222; }
 header h1 { font-size: 16px; color: #fff; }
 .tabs { display: flex; background: #161616; border-bottom: 1px solid #222; }
 .tab { padding: 13px 20px; cursor: pointer; font-size: 14px; color: #777; border-bottom: 2px solid transparent; }
@@ -3201,10 +3144,7 @@ header h1 { font-size: 16px; color: #fff; }
 .section-title { font-size: 15px; font-weight: 600; color: #fff; }
 .card { background: #1e1e1e; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; border: 1px solid #2a2a2a; }
 .card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
-.tags { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
 .tag { background: #2a2a2a; border-radius: 20px; padding: 2px 10px; font-size: 12px; color: #aaa; border: 1px solid #333; }
-.card-preview { font-size: 12px; color: #666; margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.type-badge { font-size: 11px; color: #4ade80; background: #1a3a22; border-radius: 4px; padding: 1px 6px; margin-right: 6px; }
 .row { display: flex; gap: 8px; }
 .empty { text-align: center; padding: 60px 0; color: #444; }
 .overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.75); z-index: 50; justify-content: center; align-items: flex-start; padding: 20px; overflow-y: auto; }
@@ -3212,13 +3152,10 @@ header h1 { font-size: 16px; color: #fff; }
 .modal { background: #1e1e1e; border-radius: 14px; padding: 24px; width: 100%; max-width: 480px; margin: auto; border: 1px solid #2a2a2a; }
 .modal h2 { font-size: 16px; color: #fff; margin-bottom: 18px; }
 label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
-.img-preview { max-width: 100%; border-radius: 8px; margin-top: 8px; display: none; border: 1px solid #333; }
 .upload-status { font-size: 12px; color: #888; margin-top: 4px; min-height: 16px; }
-.img-help { font-size: 12px; color: #888; line-height: 1.6; margin-bottom: 8px; }
 .img-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
 .img-item { display: flex; align-items: center; gap: 10px; background: #2a2a2a; border: 1px solid #333; border-radius: 8px; padding: 6px; }
 .img-item img { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; background: #111; flex-shrink: 0; }
-.img-item .img-name { flex: 1; font-size: 12px; color: #aaa; word-break: break-all; }
 .img-item .img-no { font-size: 12px; color: #4ade80; width: 18px; text-align: center; flex-shrink: 0; }
 .move-btns { display: flex; gap: 4px; flex-shrink: 0; }
 .move-btn { background: transparent; border: 1px solid #444; color: #ccc; padding: 4px 8px; font-size: 12px; border-radius: 6px; }
@@ -3276,34 +3213,22 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 </div>
 
 <div id="appWrap" class="hidden">
+  <div class="topbar" id="topbar">
   <header>
     <h1>🏮 新象園 LINE Bot 後台 <span class="app-version">v__APP_VERSION__</span></h1>
     <button class="btn-outline btn-sm" onclick="doLogout()">登出</button>
   </header>
   <div class="tabs">
-    <div class="tab active" onclick="switchTab('keywords')">關鍵字回覆</div>
-    <div class="tab" onclick="switchTab('info')">餐廳資料</div>
+    <div class="tab active" onclick="switchTab('info')">餐廳資料</div>
     <div class="tab" onclick="switchTab('humans')">接管管理</div>
     <div class="tab" onclick="switchTab('muted')">不由 AI 回覆</div>
     <div class="tab" onclick="switchTab('memory')">對話記憶</div>
     <div class="tab" onclick="switchTab('richmenu')">圖文選單略過文字</div>
     <div class="tab" onclick="switchTab('versions')">版本記錄</div>
   </div>
-
-  <div id="tab-keywords" class="container">
-    <div class="section-header">
-      <span class="section-title">關鍵字回覆規則</span>
-      <div class="row" style="gap:8px">
-        <button class="btn-outline btn-sm" onclick="reloadKeywords()">重新整理</button>
-        <button class="btn-green btn-sm" onclick="openModal()">+ 新增規則</button>
-      </div>
-    </div>
-    <p style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.6">用「↑」「↓」調整規則順序，按下就會儲存（會留設定備份）。象象回覆的文字提到某條規則的關鍵字時，會附上那條規則的照片；同時提到好幾條規則（例如「喜宴菜單」同時符合 12880 和 14880）時，照片會照這裡的順序合併成同一次回覆，重複的照片只傳一次。LINE 一次回覆最多 5 則訊息，扣掉 1 則文字，<b>一次最多傳 4 張照片</b>，排在後面的照片這次不會傳。</p>
-    <div id="ruleList"></div>
-    <div id="emptyMsg" class="empty hidden">尚無規則，點「新增規則」開始設定</div>
   </div>
 
-  <div id="tab-info" class="container hidden">
+  <div id="tab-info" class="container">
     <div class="section-header">
       <span class="section-title">餐廳資料（AI 回覆依據）</span>
       <div class="row" style="gap:8px">
@@ -3312,7 +3237,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
       </div>
     </div>
     <p style="font-size:12px;color:#666;margin-bottom:12px">點段落標題展開編輯，用「↑」「↓」調整段落順序（「人設與指示」固定在最上面），按「儲存餐廳資料」後才會生效，每次儲存保留版本記錄</p>
-    <p style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.6">每個段落都可以放照片，每張照片要寫一句簡短說明（例如「大象廳照片」）。AI 看不到照片，只會看到說明，覺得對客人有幫助時才會附上照片；照片會接在文字後面傳出，和關鍵字規則的照片合併計算，<b>一次最多 4 張</b>，重複的照片只傳一次。改段落名稱或調整順序時照片會跟著段落走；刪除段落或照片只會移除設定，伺服器上的照片檔不會刪除。</p>
+    <p style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.6">每個段落都可以放照片，每張照片要寫一句簡短說明（例如「大象廳照片」）。AI 看不到照片，只會看到說明，覺得對客人有幫助時才會附上照片；照片會接在文字後面傳出，<b>一次最多 4 張</b>，重複的照片只傳一次。改段落名稱或調整順序時照片會跟著段落走；刪除段落或照片只會移除設定，伺服器上的照片檔不會刪除。</p>
     <div id="infoOrphans" class="unsaved-note hidden"></div>
     <div id="infoSections" oninput="markInfoDirty()"></div>
     <div id="infoUnsaved" class="unsaved-note hidden">有尚未儲存的變更</div>
@@ -3333,7 +3258,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
       <span class="section-title">不由 AI 回覆名單</span>
       <button class="btn-outline btn-sm" onclick="loadMuted()">重新整理</button>
     </div>
-    <p style="font-size:12px;color:#666;margin-bottom:12px">名單內的顧客傳訊息時，AI 完全不回覆，也不會送關鍵字回覆、圖片或轉人工通知；訊息仍會記錄在對話歷史。顧客傳 /done 無法解除，只有在這裡按「移除」才會恢復 AI 回覆。</p>
+    <p style="font-size:12px;color:#666;margin-bottom:12px">名單內的顧客傳訊息時，AI 完全不回覆，也不會傳圖片或轉人工通知；訊息仍會記錄在對話歷史。顧客傳 /done 無法解除，只有在這裡按「移除」才會恢復 AI 回覆。</p>
     <div id="mutedStorageWarn" class="warn-box hidden"></div>
     <div class="card">
       <label for="mutedUid">LINE User ID</label>
@@ -3399,45 +3324,6 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
   <footer class="app-footer">新象園 LINE Bot v__APP_VERSION__</footer>
 </div>
 
-<div class="overlay" id="modalOverlay" onclick="closeOverlay(event)">
-  <div class="modal">
-    <h2 id="modalTitle">新增關鍵字規則</h2>
-    <input type="hidden" id="editIdx" value="" />
-
-    <label>觸發關鍵字（逗號分隔）</label>
-    <input type="text" id="fKeywords" placeholder="菜單,menu,想看菜單" />
-
-    <label>回覆類型</label>
-    <select id="fType" onchange="updateTypeUI()">
-      <option value="text">純文字</option>
-      <option value="image">純圖片</option>
-      <option value="both">文字＋圖片</option>
-    </select>
-
-    <div id="textSection">
-      <label>回覆文字</label>
-      <textarea id="fText" rows="3" placeholder="輸入回覆內容..."></textarea>
-    </div>
-
-    <div id="imageSection" class="hidden">
-      <label>照片（<span id="imgCount">0</span> / 5 張）</label>
-      <p class="img-help">一條規則最多放 5 張照片，會照下面的順序傳給客人。LINE 一次回覆最多 5 則訊息，而象象每次都會先回 1 則文字，所以客人<b>一次最多收到 4 張照片</b>；同時提到好幾條規則時，照片會合併成同一次回覆（重複的照片只傳一次），超過 4 張的部分這次不會傳。</p>
-      <div id="imgList" class="img-list"></div>
-      <input type="file" id="fImageFile" accept="image/*" multiple onchange="handleUpload(event)" />
-      <div class="row">
-        <input type="text" id="fImageUrl" placeholder="或貼上照片網址 https://..." style="margin-bottom:0" onkeydown="if (event.key === 'Enter') { event.preventDefault(); addImageUrl(); }" />
-        <button type="button" class="btn-outline btn-sm" id="addImageUrlBtn" onclick="addImageUrl()">加入網址</button>
-      </div>
-      <div class="upload-status" id="uploadStatus"></div>
-    </div>
-
-    <div class="row" style="margin-top:16px">
-      <button class="btn-green" style="flex:1" onclick="saveRule()">儲存規則</button>
-      <button class="btn-outline" onclick="closeModal()">取消</button>
-    </div>
-  </div>
-</div>
-
 <div class="overlay" id="releaseOverlay" onclick="if (event.target === this) closeRelease()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="releaseTitle">
     <h2 id="releaseTitle">解除接管</h2>
@@ -3469,7 +3355,7 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 
 <script>
 let pw = '';
-let config = { restaurant_info: '', keyword_replies: [], info_photos: [] };
+let config = { restaurant_info: '', info_photos: [] };
 
 // ── Auth ──────────────────────────────────────────────────────
 function doLogin() {
@@ -3481,8 +3367,8 @@ function doLogin() {
       config = data;
       document.getElementById('loginWrap').classList.add('hidden');
       document.getElementById('appWrap').classList.remove('hidden');
+      switchTab('info');   // 登入後一律從「餐廳資料」開始
       renderInfoSections(config.restaurant_info || '');
-      renderRules();
     })
     .catch(e => document.getElementById('loginErr').textContent = e.message);
 }
@@ -3497,7 +3383,7 @@ function doLogout() {
 
 // ── Tabs ──────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['keywords','info','humans','muted','memory','richmenu','versions'];
+  const names = ['info','humans','muted','memory','richmenu','versions'];   // 順序與分頁列相同
   document.querySelectorAll('.tab').forEach((el, i) => el.classList.toggle('active', names[i] === name));
   names.forEach(n =>
     document.getElementById('tab-' + n).classList.toggle('hidden', n !== name)
@@ -3905,247 +3791,10 @@ function api(path, method = 'GET', body = null) {
   }).then(r => r.json());
 }
 
-// ── Rules render ──────────────────────────────────────────────
-const MAX_IMAGES = 5;        // 每條規則最多 5 張（LINE 一次回覆最多 5 則）
+// ── 設定儲存 ──────────────────────────────────────────────────
 const MAX_SECTION_PHOTOS = 10;   // 餐廳資料每個段落最多幾張照片（與伺服器 MAX_PHOTOS_PER_SECTION 相同）
 const MAX_PHOTO_CAPTION = 40;    // 照片說明字數上限（與伺服器 INFO_PHOTO_CAPTION_MAX 相同）
-let configSaving = false;    // 關鍵字與餐廳資料共用：同一時間只送一個儲存，避免互相蓋掉
-
-// 舊規則只有 image_url；image_urls 存在時以它為準（空清單代表照片都刪掉了）
-function ruleImages(r) {
-  if (!r) return [];
-  const raw = Array.isArray(r.image_urls) ? r.image_urls : [r.image_url];
-  const out = [];
-  raw.forEach(u => { if (typeof u === 'string' && u.trim() && !out.includes(u.trim())) out.push(u.trim()); });
-  return out;
-}
-
-function renderRules() {
-  const rules = config.keyword_replies || [];
-  document.getElementById('emptyMsg').classList.toggle('hidden', rules.length > 0);
-  document.getElementById('ruleList').innerHTML = rules.map((r, i) => {
-    const imgs = ruleImages(r);
-    const preview = r.text ? escHtml(r.text)
-      : imgs.length ? '📷 ' + imgs.length + ' 張：' + imgs.map(u => escHtml(u.split('/').pop())).join('、') : '';
-    return `
-    <div class="card">
-      <div class="card-header">
-        <div class="tags">${(r.keywords || []).map(k => `<span class="tag">${escHtml(k)}</span>`).join('')}</div>
-        <div class="row">
-          <div class="move-btns">
-            <button class="move-btn" title="上移" onclick="moveRule(${i}, -1)" ${i === 0 || configSaving ? 'disabled' : ''}>↑</button>
-            <button class="move-btn" title="下移" onclick="moveRule(${i}, 1)" ${i === rules.length - 1 || configSaving ? 'disabled' : ''}>↓</button>
-          </div>
-          <button class="btn-outline btn-sm" onclick="editRule(${i})">編輯</button>
-          <button class="btn-red btn-sm" onclick="deleteRule(${i})">刪除</button>
-        </div>
-      </div>
-      <div class="card-preview">
-        <span class="type-badge">${{text:'文字',image:'圖片',both:'文字+圖片'}[r.message_type] || ''}</span>
-        ${preview}${r.text && imgs.length ? '（📷 ' + imgs.length + ' 張）' : ''}
-      </div>
-    </div>`;
-  }).join('');
-}
-
-// 先改畫面再儲存；失敗時 revert 還原畫面，並與伺服器目前的設定同步。
-// 送出的 restaurant_info 是伺服器上已儲存的版本，不會帶走或蓋掉「餐廳資料」分頁尚未儲存的編輯。
-function saveRules(okMsg, failMsg, revert, onOk) {
-  configSaving = true;
-  renderRules();
-  const fail = r => { configSaving = false; revert(); renderRules(); saveFailed(r, failMsg); };
-  return api('/config', 'POST', config).then(r => {
-    if (!r || !r.ok) return fail(r);
-    configSaving = false;
-    showToast(okMsg);
-    renderRules();
-    if (onOk) onOk();
-  }).catch(() => fail(null));
-}
-
-function moveRule(i, delta) {
-  const rules = config.keyword_replies || [];
-  const j = i + delta;
-  if (configSaving || j < 0 || j >= rules.length) return;
-  const before = rules.slice();
-  [rules[i], rules[j]] = [rules[j], rules[i]];
-  saveRules('已調整順序', '調整順序失敗', () => { config.keyword_replies = before; });
-}
-
-// ── Modal ─────────────────────────────────────────────────────
-let modalImages = [];       // 這次編輯中的照片清單（複本，按「儲存規則」才寫回）
-let modalSession = 0;       // 每次開關視窗都換號：舊視窗還沒完成的上傳不會加到別條規則
-let uploadsInFlight = 0;
-let editRuleId = null;
-
-function openModal(rule = null, idx = null) {
-  modalSession++;
-  uploadsInFlight = 0;
-  editRuleId = rule && rule.id ? rule.id : null;
-  document.getElementById('modalTitle').textContent = rule ? '編輯規則' : '新增規則';
-  document.getElementById('editIdx').value = idx !== null ? idx : '';
-  document.getElementById('fKeywords').value = rule ? (rule.keywords || []).join(',') : '';
-  document.getElementById('fType').value = rule ? rule.message_type : 'text';
-  document.getElementById('fText').value = rule?.text || '';
-  document.getElementById('fImageUrl').value = '';
-  document.getElementById('fImageFile').value = '';
-  document.getElementById('uploadStatus').textContent = '';
-  modalImages = ruleImages(rule);
-  renderModalImages();
-  updateTypeUI();
-  document.getElementById('modalOverlay').classList.add('open');
-}
-
-function editRule(i) { openModal(config.keyword_replies[i], i); }
-
-function closeModal() {
-  modalSession++;
-  uploadsInFlight = 0;
-  modalImages = [];
-  document.getElementById('fImageFile').value = '';
-  document.getElementById('modalOverlay').classList.remove('open');
-}
-
-function closeOverlay(e) { if (e.target === document.getElementById('modalOverlay')) closeModal(); }
-
-function updateTypeUI() {
-  const t = document.getElementById('fType').value;
-  document.getElementById('textSection').classList.toggle('hidden', t === 'image');
-  document.getElementById('imageSection').classList.toggle('hidden', t === 'text');
-}
-
-function renderModalImages() {
-  const n = modalImages.length;
-  document.getElementById('imgCount').textContent = n;
-  document.getElementById('imgList').innerHTML = modalImages.map((u, i) => `
-    <div class="img-item">
-      <span class="img-no">${i + 1}</span>
-      <img src="${escHtml(u)}" alt="照片 ${i + 1}" />
-      <span class="img-name">${escHtml(u.split('/').pop())}</span>
-      <div class="move-btns">
-        <button type="button" class="move-btn" title="上移" onclick="moveImage(${i}, -1)" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button type="button" class="move-btn" title="下移" onclick="moveImage(${i}, 1)" ${i === n - 1 ? 'disabled' : ''}>↓</button>
-        <button type="button" class="move-btn" title="刪除這張" onclick="removeImage(${i})">✕</button>
-      </div>
-    </div>`).join('');
-  const full = n + uploadsInFlight >= MAX_IMAGES;
-  document.getElementById('fImageFile').disabled = full;
-  document.getElementById('addImageUrlBtn').disabled = full;
-}
-
-function moveImage(i, delta) {
-  const j = i + delta;
-  if (j < 0 || j >= modalImages.length) return;
-  [modalImages[i], modalImages[j]] = [modalImages[j], modalImages[i]];
-  renderModalImages();
-}
-
-function removeImage(i) {
-  modalImages.splice(i, 1);
-  renderModalImages();
-  document.getElementById('uploadStatus').textContent = '已移除，按「儲存規則」後生效';
-}
-
-// 貼上網址加入清單；回傳是否成功
-function addImageUrl() {
-  const input = document.getElementById('fImageUrl');
-  const status = document.getElementById('uploadStatus');
-  const url = input.value.trim();
-  if (!url) return true;
-  if (!/^https:\/\/\S+$/i.test(url)) { status.textContent = '❌ 照片網址要以 https:// 開頭（LINE 只接受 https）'; return false; }
-  if (modalImages.includes(url)) { status.textContent = '❌ 這張照片已經在清單裡'; return false; }
-  if (modalImages.length + uploadsInFlight >= MAX_IMAGES) { status.textContent = '❌ 一條規則最多 5 張照片，請先刪除再加入'; return false; }
-  modalImages.push(url);
-  input.value = '';
-  status.textContent = '✅ 已加入，按「儲存規則」後生效';
-  renderModalImages();
-  return true;
-}
-
-// 可一次選多張，也可以一張一張連續上傳；依選擇順序逐張上傳、接在清單後面
-async function handleUpload(e) {
-  const input = e.target;
-  const files = Array.from(input.files || []);
-  input.value = '';
-  if (!files.length) return;
-  const session = modalSession;
-  const status = document.getElementById('uploadStatus');
-  const room = MAX_IMAGES - modalImages.length - uploadsInFlight;
-  if (room <= 0) { status.textContent = '❌ 一條規則最多 5 張照片，請先刪除再上傳'; return; }
-  const batch = files.slice(0, room);
-  const skipped = files.length - batch.length;
-  const names = batch.map(f => f.name);
-  const sameName = names.some((n, i) => names.indexOf(n) !== i);
-  uploadsInFlight += batch.length;
-  renderModalImages();
-  let ok = 0;
-  const failed = [];
-  for (const [k, file] of batch.entries()) {
-    if (session !== modalSession) return;   // 已取消或改編輯別條規則：結果不加進任何規則
-    status.textContent = `上傳中 ${k + 1}/${batch.length}...`;
-    let data = null;
-    try {
-      const form = new FormData();
-      form.append('file', file);
-      const r = await fetch('/admin/upload', { method: 'POST', headers: { 'X-Admin-Password': pw }, body: form });
-      data = await r.json();
-    } catch (err) { data = null; }
-    if (session !== modalSession) return;
-    uploadsInFlight--;
-    if (data && data.url && !modalImages.includes(data.url) && modalImages.length < MAX_IMAGES) {
-      modalImages.push(data.url);
-      ok++;
-    } else {
-      failed.push(file.name + (data && data.error ? '（' + data.error + '）' : ''));
-    }
-    renderModalImages();
-  }
-  const msgs = [];
-  if (ok) msgs.push(`✅ 上傳 ${ok} 張，按「儲存規則」後生效`);
-  if (failed.length) msgs.push('❌ 上傳失敗：' + failed.join('、'));
-  if (skipped) msgs.push(`⚠️ 超過 5 張上限，略過 ${skipped} 張`);
-  if (sameName) msgs.push('同名檔案已分別存成不同檔名，不會互相覆蓋');
-  status.textContent = msgs.join('；');
-}
-
-function saveRule() {
-  if (configSaving) { showToast('正在儲存，請稍候', true); return; }
-  if (uploadsInFlight > 0) { alert('照片還在上傳中，請等上傳完成再儲存'); return; }
-  if (!addImageUrl()) return;   // 貼了網址但還沒按「加入網址」時一併加入
-  const keywords = document.getElementById('fKeywords').value.split(',').map(k => k.trim()).filter(Boolean);
-  if (!keywords.length) { alert('請輸入至少一個關鍵字'); return; }
-  if (modalImages.length > MAX_IMAGES) { alert('一條規則最多 5 張照片'); return; }
-  const rules = config.keyword_replies;
-  let idx = document.getElementById('editIdx').value;
-  if (idx !== '' && editRuleId) {
-    idx = rules.findIndex(r => r.id === editRuleId);   // 以 id 找，清單順序變過也不會存錯條
-    if (idx < 0) { alert('這條規則已經不在清單上（可能被刪除或重新整理），請關閉後重新開啟'); return; }
-  }
-  const old = idx !== '' ? rules[parseInt(idx)] : null;
-  const rule = {
-    ...(old || {}),
-    id: old?.id || Date.now().toString(),
-    keywords,
-    message_type: document.getElementById('fType').value,
-    text: document.getElementById('fText').value.trim(),
-    image_urls: modalImages.slice(),
-    image_url: modalImages[0] || '',
-  };
-  const before = rules.slice();
-  if (old) rules[parseInt(idx)] = rule;
-  else rules.push(rule);
-  const session = modalSession;
-  saveRules('已儲存', '儲存失敗', () => { config.keyword_replies = before; },
-            () => { if (session === modalSession) closeModal(); });
-}
-
-function deleteRule(i) {
-  if (configSaving) { showToast('正在儲存，請稍候', true); return; }
-  if (!confirm('確定刪除這個規則？')) return;
-  const before = config.keyword_replies.slice();
-  config.keyword_replies.splice(i, 1);
-  saveRules('已刪除', '刪除失敗', () => { config.keyword_replies = before; });
-}
+let configSaving = false;    // 同一時間只送一個儲存
 
 function saveInfo() {
   if (configSaving) { showToast('正在儲存，請稍候', true); return; }
@@ -4166,8 +3815,7 @@ function saveInfo() {
   const btn = document.getElementById('saveInfoBtn');
   configSaving = true;
   btn.disabled = true;
-  renderRules();
-  const done = () => { configSaving = false; btn.disabled = false; renderRules(); };
+  const done = () => { configSaving = false; btn.disabled = false; };
   const fail = r => {
     done();
     // 畫面保留尚未儲存的內容（含調整過的順序），不會被伺服器版本蓋掉
@@ -4187,16 +3835,13 @@ function saveInfo() {
 }
 
 // 失敗時顯示伺服器的原因（例如「尚未接上儲存空間」），並與伺服器目前的設定同步
-// （只重畫關鍵字清單；餐廳資料分頁尚未儲存的編輯留在畫面上）
+// （餐廳資料分頁尚未儲存的編輯留在畫面上）
 function saveFailed(r, fallback) {
   showToast(r && r.error ? fallback + '：' + r.error : fallback, true);
-  api('/config').then(data => { if (!configSaving) { config = data; renderRules(); } }).catch(() => {});
+  api('/config').then(data => { if (!configSaving) config = data; }).catch(() => {});
 }
 
 // ── Reload helpers ────────────────────────────────────────────
-function reloadKeywords() {
-  api('/config').then(data => { config = data; renderRules(); showToast('已重新整理'); });
-}
 function reloadInfo() {
   if (infoDirty && !confirm('餐廳資料有尚未儲存的變更，重新整理會放棄這些變更，確定嗎？')) return;
   api('/config').then(data => { config = data; renderInfoSections(config.restaurant_info || ''); showToast('已重新整理'); });
@@ -4522,7 +4167,7 @@ function addInfoPhotoUrl(card) {
   return true;
 }
 
-// 與關鍵字規則相同：可一次選多張，依選擇順序逐張上傳、接在這個段落的照片後面
+// 可一次選多張，依選擇順序逐張上傳、接在這個段落的照片後面
 async function handleInfoUpload(e) {
   const input = e.target;
   const card = input.closest('.acc-card');
@@ -4622,7 +4267,6 @@ function restoreVersion(i) {
     if (r.ok) {
       config = r.config;
       renderInfoSections(config.restaurant_info || '');
-      renderRules();
       showToast('已還原');
       loadVersions();
       loadRichMenuSkip();
