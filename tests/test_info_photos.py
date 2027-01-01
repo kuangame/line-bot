@@ -111,6 +111,22 @@ class SectionMappingTests(_Base):
         self.assertEqual(main.info_photo_catalog(), [])   # 沒有人設段落、也沒有「場地」
         self.assertEqual(main.photo_catalog_prompt(), "")
 
+    def test_catalog_prompt_is_mechanical_only(self):
+        """v1.12.1：提示只說明照片可以傳、標記語法和張數上限，不規定什麼時候附照片。"""
+        main._config = CFG
+        self.assertEqual(main.photo_catalog_prompt(), (
+            "【可以傳給客人的照片】\n"
+            "下面這些照片可以傳給客人。"
+            "要附照片時，在回覆裡放 [[圖:編號]]，例如 [[圖:p1]]；系統會移除標記，在文字後面傳送照片。"
+            "每次回覆最多傳 4 張照片。\n"
+            "- p1｜人設與指示｜象象人偶\n"
+            "- p2｜場地｜大象廳照片\n"
+            "- p3｜場地｜小象廳照片\n"
+            "- p4｜場地｜龍鳳廳照片"))
+        prompt = main.photo_catalog_prompt()
+        for phrase in ("節制", "大多數", "不需要照片", "想看", "明顯有幫助", "才在回覆"):
+            self.assertNotIn(phrase, prompt)
+
     def test_normalize_drops_bad_items(self):
         raw = [
             "x", {"title": "", "photos": [{"url": U[0], "caption": "a"}]},
