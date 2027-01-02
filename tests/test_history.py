@@ -84,7 +84,7 @@ class HistoryTests(hm.HumanTakeoverTests):
 
     def spy_llm(self, reply="AI 回覆"):
         calls = []
-        main.ask_llm = lambda msg, history=None, summary="": calls.append((msg, list(history or []))) or reply
+        main.ask_llm = lambda msg, history=None, summary="", **kw: calls.append((msg, list(history or []))) or reply
         return calls
 
     def round(self, text: str, uid: str = UID, token: str = "tok") -> str:
@@ -411,7 +411,7 @@ class HistoryTests(hm.HumanTakeoverTests):
         self.use_dir()
         seen = []
 
-        def slow_llm(msg, history=None, summary=""):
+        def slow_llm(msg, history=None, summary="", **kw):
             seen.append((msg, [r["content"] for r in history or []]))
             time.sleep(0.2)
             return f"回覆:{msg}"

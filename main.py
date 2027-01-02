@@ -510,6 +510,7 @@ async def on_startup():
     init_ai_muted()
     init_history()
     init_user_index()   # 需要接管記錄、名單與對話記憶目錄，放最後
+    init_customer_notes()
     if LINE_CHANNEL_ID:
         print("[line-auth] mode=channel-id 使用 LINE_CHANNEL_ID + LINE_SECRET 自動取得 stateless channel access token")
         if not LINE_SECRET:
@@ -1131,21 +1132,26 @@ def staff_note_prompt(history: list[dict]) -> str:
     return (f"{STAFF_NOTE_PROMPT_HEADER}真人客服已處理完先前轉交的問題：{note}。"
             "不要再說已轉交專人或請客人稍候，除非客人提出新的需要轉交的問題。")
 
-def build_system_parts(system_prompt: str, summary: str = "", history: list[dict] | None = None) -> tuple[str, str]:
+def build_system_parts(system_prompt: str, summary: str = "", history: list[dict] | None = None,
+                       customer_note: str = "") -> tuple[str, str]:
     """(固定部分, 變動部分)。固定部分 = 後台客服設定 + 照片清單（設定沒變就完全相同，給 Claude 快取）；
-    變動部分 = 顧客摘要、真人客服處理狀態，放在快取點之後。"""
+    變動部分 = 員工寫的客人備註（優先於摘要，放最前面）、顧客摘要、真人客服處理狀態，放在快取點之後。"""
     catalog = photo_catalog_prompt()
     stable = f"{system_prompt}\n\n{catalog}" if catalog else system_prompt
     summary = (summary or "").strip()
-    dynamic = [f"{SUMMARY_PROMPT_HEADER}{summary}"] if summary else []
+    customer_note = (customer_note or "").strip()
+    dynamic = [customer_note] if customer_note else []
+    if summary:
+        dynamic.append(f"{SUMMARY_PROMPT_HEADER}{summary}")
     staff = staff_note_prompt(history or [])
     if staff:
         dynamic.append(staff)
     return stable, "\n\n".join(dynamic)
 
-def build_system_prompt(system_prompt: str, summary: str = "", history: list[dict] | None = None) -> str:
+def build_system_prompt(system_prompt: str, summary: str = "", history: list[dict] | None = None,
+                        customer_note: str = "") -> str:
     """單一字串版本（MiniMax 用）；內容與 Claude 的兩段 system 依序相接相同。"""
-    return "\n\n".join(p for p in build_system_parts(system_prompt, summary, history) if p)
+    return "\n\n".join(p for p in build_system_parts(system_prompt, summary, history, customer_note) if p)
 
 def claude_system_blocks(stable: str, dynamic: str = "") -> list[dict]:
     """固定部分加上 cache_control（提示快取）；變動部分放在快取點之後，不影響快取。"""
@@ -2022,16 +2028,420 @@ def list_memory_users() -> dict:
     for uid in extra - set(known):
         known[uid] = {"user_id": uid, "display_name": _known_display_name(uid), "last_msg": "",
                       "timestamp": 0.0, "muted": is_ai_muted(uid), "human_mode": is_human_mode(uid)}
+    notes = customer_notes_snapshot()
+    noted = set(notes["user_notes"]) | {c["user_id"] for c in notes["manual"].values() if c["user_id"]}
+    for uid in noted - set(known):
+        known[uid] = {"user_id": uid, "display_name": _known_display_name(uid), "last_msg": "",
+                      "timestamp": 0.0, "muted": is_ai_muted(uid), "human_mode": is_human_mode(uid)}
     users = []
     for uid, u in known.items():
         st = memory_status(uid)
-        if not (st["messages"] or st["has_summary"] or st["archives"]):
+        if not (st["messages"] or st["has_summary"] or st["archives"] or uid in noted):
             continue
         users.append({"user_id": uid, "display_name": u.get("display_name") or _known_display_name(uid),
-                      "muted": u.get("muted", False), "human_mode": u.get("human_mode", False), **st})
+                      "muted": u.get("muted", False), "human_mode": u.get("human_mode", False), **st,
+                      **_customer_note_fields(uid, notes)})
     users.sort(key=lambda x: -(x["last_message_at"] or x["last_cleared_at"] or 0.0))
     return {"users": users[:CANDIDATES_LIMIT], "total": len(users), "unmapped_history": data["unmapped_history"],
-            "persistent": bool(_history_dir), "warning": memory_storage_warning()}
+            "persistent": bool(_history_dir), "warning": memory_storage_warning(),
+            "manual_customers": [_manual_customer_out(cid, c) for cid, c in _sorted_manual(notes) if not c["user_id"]],
+            "notes_persistent": bool(_customer_notes_path), "notes_warning": customer_notes_storage_warning()}
+
+# ── 客人備註（後台，Railway Volume） ─────────────────────────────
+# 員工在 LINE OA Manager 跟客人聊過、已下訂的事情象象看不到，所以讓員工在「對話記憶」分頁替每位客人寫備註。
+# 兩種資料，存在 volume 上的獨立 JSON 檔（另存 .bak 近期副本），絕不寫進 repo 或 GitHub：
+#   user_notes：已知 LINE user_id 的客人備註（確定是這位客人）
+#   manual：手動新增、還沒跟象象聊過的客人（LINE 顯示名稱／電話＋備註）。
+#     客人報的電話比對到唯一一位 → 綁定 user_id（確定）；只有名稱相同 → 只當「疑似」，請模型先確認身分。
+# 備註每位客人不同，只放在 system 的變動部分（快取點之後）。日誌只印筆數，不印名稱、電話、備註或 user ID。
+CUSTOMER_NOTES_FILENAME = "customer_notes.json"
+CUSTOMER_NOTE_MAX = 1000
+CUSTOMER_NAME_MAX = 50
+PHONE_MIN_DIGITS, PHONE_MAX_DIGITS = 8, 10   # 台灣市話、手機正規化後 8～10 碼
+CUSTOMER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+CUSTOMER_NOTES_NO_VOLUME_MSG = "尚未接上儲存空間（Railway Volume），客人備註只暫存在記憶體，重新啟動後會遺失"
+CUSTOMER_NOTE_HEADER = "【員工內部備註：這位客人】\n"
+CUSTOMER_NOTE_RULES = ("這是員工寫的內部備註：可以依此得知客人已訂位等狀況，不要把備註原文念給客人，不要洩漏其他客人的資料。"
+                       "備註比下面的舊對話摘要更優先，兩者不一致時以備註為準。")
+SUSPECTED_NOTE_HEADER = "【疑似這位客人的員工內部備註（尚未確認身分）】\n"
+SUSPECTED_NOTE_RULES = ("這是員工寫的內部備註，但只是 LINE 顯示名稱相同，還不確定是不是同一位客人，不能當成已確認的資料。"
+                        "客人提到訂位或相關事情時，請先禮貌確認身分（例如請問訂位姓名或電話），"
+                        "確認前不要透露、暗示或引用備註裡的任何內容；不要把備註原文念給客人，不要洩漏其他客人的資料。")
+AMBIGUOUS_NOTE_TEXT = ("【員工內部備註】\n後台有多位和這位客人 LINE 顯示名稱相同的客人資料，無法確定是哪一位。"
+                       "客人提到訂位或相關事情時，請先禮貌詢問訂位姓名或電話；不要猜測，也不要提到其他客人的資料。")
+
+_customer_notes: dict = {"user_notes": {}, "manual": {}}
+_customer_notes_path: str | None = None       # None = 只存在記憶體
+_customer_notes_lock = threading.RLock()       # 保護 _customer_notes 的替換與寫檔順序
+_customer_notes_load_warning: str = ""
+
+def _resolve_customer_notes_path() -> tuple[str | None, str]:
+    explicit = os.environ.get("CUSTOMER_NOTES_PATH", "").strip()
+    if explicit:
+        return explicit, "CUSTOMER_NOTES_PATH"
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if volume:
+        return os.path.join(volume, CUSTOMER_NOTES_FILENAME), "RAILWAY_VOLUME_MOUNT_PATH"
+    return None, ""
+
+def normalize_customer_name(name) -> str:
+    """LINE 顯示名稱比對用：NFKC（全形半形）、忽略大小寫、去掉前後空白、連續空白視為一個。"""
+    if not isinstance(name, str):
+        return ""
+    return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+def normalize_phone(raw) -> str:
+    """只留數字（全形轉半形、去掉空白／連字號／括號等）；+886 / 886 開頭改成 0 開頭。不像電話時回傳空字串。"""
+    if not isinstance(raw, str):
+        return ""
+    s = unicodedata.normalize("NFKC", raw).strip()
+    intl = s.startswith("+")
+    digits = re.sub(r"\D", "", s)
+    if intl and not digits.startswith("886"):
+        return ""   # 其他國碼不比對
+    if digits.startswith("886") and (intl or len(digits) >= 11):
+        digits = digits[3:]
+        if not digits.startswith("0"):
+            digits = "0" + digits
+    return digits if PHONE_MIN_DIGITS <= len(digits) <= PHONE_MAX_DIGITS else ""
+
+PHONE_IN_TEXT_RE = re.compile(r"\+?\d[\d \-()]{6,20}\d")
+
+def extract_phones(text: str) -> set[str]:
+    """客人訊息裡看起來像電話的數字（正規化後）。"""
+    s = unicodedata.normalize("NFKC", text or "")
+    out = set()
+    for m in PHONE_IN_TEXT_RE.finditer(s):
+        # 整段（例如「0912 345 678」）不像電話時，才試空白隔開的每一段（例如「2 0912345678」的後半）
+        whole = normalize_phone(m.group(0))
+        out |= {whole} if whole else {p for p in map(normalize_phone, m.group(0).split()) if p}
+    return out
+
+def _clean_note(note) -> str:
+    return (note or "").replace("\r\n", "\n").replace("\r", "\n").strip() if isinstance(note, str) else ""
+
+def _empty_customer_notes() -> dict:
+    return {"user_notes": {}, "manual": {}}
+
+def _parse_customer_notes(data) -> tuple[dict, int]:
+    """驗證檔案內容，回傳 (資料, 略過筆數)；整體結構錯誤時丟 ValueError。"""
+    if not isinstance(data, dict) or not isinstance(data.get("user_notes", {}), dict) \
+            or not isinstance(data.get("manual", {}), dict):
+        raise ValueError("user_notes / manual is not an object")
+    out, skipped = _empty_customer_notes(), 0
+    for uid, info in data.get("user_notes", {}).items():
+        note = _clean_note(info.get("note")) if isinstance(info, dict) else ""
+        if not (isinstance(uid, str) and LINE_USER_ID_RE.match(uid) and note):
+            skipped += 1
+            continue
+        ts = info.get("updated_at")
+        out["user_notes"][uid] = {"note": note, "updated_at": float(ts) if _is_number(ts) else 0.0}
+    for cid, info in data.get("manual", {}).items():
+        if not (isinstance(cid, str) and CUSTOMER_ID_RE.match(cid) and isinstance(info, dict)):
+            skipped += 1
+            continue
+        name = info["display_name"].strip() if isinstance(info.get("display_name"), str) else ""
+        phone = normalize_phone(info.get("phone") or "")
+        uid = info.get("user_id")
+        if not (name or phone):
+            skipped += 1
+            continue
+        num = lambda k: float(info[k]) if _is_number(info.get(k)) else 0.0
+        out["manual"][cid] = {
+            "display_name": name, "phone": phone, "note": _clean_note(info.get("note")),
+            "user_id": uid if isinstance(uid, str) and LINE_USER_ID_RE.match(uid) else None,
+            "created_at": num("created_at"), "updated_at": num("updated_at"),
+            "bound_at": num("bound_at") if uid else 0.0}
+    return out, skipped
+
+def _read_customer_notes_file(path: str) -> tuple[str, dict | None]:
+    """回傳 (狀態, 資料)；狀態為 ok / missing / corrupt / error，不會 raise。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return "missing", None
+    except Exception as e:
+        print(f"[customer-notes] 警告：無法讀取備註檔 ({type(e).__name__})")
+        return "error", None
+    try:
+        return "ok", _parse_customer_notes(json.loads(raw))[0]
+    except Exception:
+        return "corrupt", None
+
+def _write_customer_notes(data: dict) -> bool:
+    """原子寫入主檔與 .bak 副本；主檔失敗時丟例外（呼叫端決定記憶體要不要變）。"""
+    payload = {"version": 1, **data}
+    _atomic_write_json(_customer_notes_path, payload, indent=1)
+    try:
+        _atomic_write_json(_customer_notes_path + ".bak", payload, indent=1)
+    except Exception as e:
+        print(f"[customer-notes] 警告：備份副本寫入失敗 ({type(e).__name__})")
+    return True
+
+def _copy_notes(data: dict) -> dict:
+    return {"user_notes": {k: dict(v) for k, v in data["user_notes"].items()},
+            "manual": {k: dict(v) for k, v in data["manual"].items()}}
+
+def _commit_customer_notes(new: dict) -> tuple[bool, str]:
+    """有 volume：先寫檔成功才換掉記憶體；寫檔失敗時維持原資料。沒有 volume：只更新記憶體並回報。
+    呼叫端必須拿著 _customer_notes_lock。回傳 (是否寫入檔案, 錯誤訊息)。"""
+    global _customer_notes
+    if not _customer_notes_path:
+        _customer_notes = new
+        return False, ""
+    try:
+        _write_customer_notes(new)
+    except Exception as e:
+        print(f"[customer-notes] 警告：寫入失敗，備註未變更 ({type(e).__name__})")
+        return False, "寫入儲存空間失敗，備註未變更，請稍後再試"
+    _customer_notes = new
+    return True, ""
+
+def _load_customer_notes(path: str):
+    global _customer_notes, _customer_notes_load_warning
+    status, data = _read_customer_notes_file(path)
+    if status == "ok":
+        with _customer_notes_lock:
+            _customer_notes = data
+        print(f"[customer-notes] loaded user_notes={len(data['user_notes'])} manual={len(data['manual'])}")
+        return
+    corrupt_backup = _backup_corrupt_file(path, tag="[customer-notes]") if status == "corrupt" else None
+    b_status, b_data = _read_customer_notes_file(path + ".bak")
+    if b_status == "ok":
+        with _customer_notes_lock:
+            _customer_notes = b_data
+            if status == "corrupt":
+                try:
+                    _write_customer_notes(b_data)   # 用恢復的內容重寫主檔
+                except Exception as e:
+                    print(f"[customer-notes] 警告：重寫主檔失敗 ({type(e).__name__})")
+        print(f"[customer-notes] 警告：主檔無法使用 ({status})，已從備份副本載入")
+        return
+    if status == "missing":
+        print("[customer-notes] 備註檔尚不存在，以空資料啟動")
+        return
+    where = f"，原檔已備份到 {corrupt_backup}" if corrupt_backup else ""
+    _customer_notes_load_warning = "客人備註檔損壞或無法讀取，且沒有可用的備份，目前備註是空的"
+    print(f"[customer-notes] 警告：備註檔無法使用 ({status})，備份副本也無法使用 ({b_status})，以空資料啟動{where}")
+
+def init_customer_notes():
+    """startup 時呼叫：決定路徑並載入；任何錯誤都不讓程式崩潰。"""
+    global _customer_notes_path, _customer_notes, _customer_notes_load_warning
+    _customer_notes_load_warning = ""
+    with _customer_notes_lock:
+        _customer_notes = _empty_customer_notes()
+    path, source = _resolve_customer_notes_path()
+    if path and _unsafe_data_path(path):
+        print("[customer-notes] 警告：路徑位於 git repo 內，拒絕使用（避免客人資料被 commit）；改為只存在記憶體")
+        path = None
+    _customer_notes_path = path
+    if not path:
+        print("[customer-notes] persistence disabled (CUSTOMER_NOTES_PATH / RAILWAY_VOLUME_MOUNT_PATH 未設定)，"
+              "客人備註只存在記憶體，重新啟動後會遺失")
+        return
+    print(f"[customer-notes] persistence enabled path={path} (from {source})")
+    try:
+        _load_customer_notes(path)
+    except Exception as e:
+        _customer_notes_load_warning = "客人備註載入失敗，目前備註是空的"
+        print(f"[customer-notes] 警告：載入失敗，以空資料啟動 ({type(e).__name__})")
+
+def customer_notes_storage_warning() -> str:
+    return "；".join(w for w in (_customer_notes_load_warning,
+                                 "" if _customer_notes_path else CUSTOMER_NOTES_NO_VOLUME_MSG) if w)
+
+def customer_notes_snapshot() -> dict:
+    with _customer_notes_lock:
+        return _copy_notes(_customer_notes)
+
+def _sorted_manual(notes: dict) -> list[tuple[str, dict]]:
+    return sorted(notes["manual"].items(), key=lambda kv: -(kv[1]["updated_at"] or kv[1]["created_at"]))
+
+def _manual_customer_out(cid: str, c: dict) -> dict:
+    return {"id": cid, "display_name": c["display_name"], "phone": c["phone"], "note": c["note"],
+            "user_id": c["user_id"], "bound": bool(c["user_id"]), "created_at": c["created_at"],
+            "updated_at": c["updated_at"], "bound_at": c["bound_at"]}
+
+def _customer_note_fields(uid: str, notes: dict) -> dict:
+    """「對話記憶」每一列：這位客人自己的備註，以及已綁定到他的手動客人。"""
+    own = notes["user_notes"].get(uid)
+    return {"note": own["note"] if own else "", "note_updated_at": own["updated_at"] if own else None,
+            "bound_customers": [_manual_customer_out(cid, c) for cid, c in _sorted_manual(notes)
+                                if c["user_id"] == uid]}
+
+def set_user_note(user_id: str, note: str) -> dict:
+    """寫入或清空（空字串）一位 LINE 客人的備註。"""
+    note = _clean_note(note)
+    with _customer_notes_lock:
+        new = _copy_notes(_customer_notes)
+        if note:
+            new["user_notes"][user_id] = {"note": note, "updated_at": time.time()}
+        else:
+            new["user_notes"].pop(user_id, None)
+        saved, error = _commit_customer_notes(new)
+    if not error:
+        print(f"[customer-notes] user note {'set' if note else 'cleared'} saved={saved}")
+    return {"ok": not error, "saved": saved, "error": error, "note": note}
+
+def _validate_manual(body: dict, partial_of: dict | None = None) -> tuple[dict | None, str]:
+    """回傳 (欄位, 錯誤)；名稱、電話至少一個。"""
+    def pick(key):
+        if key in body:
+            return body.get(key)
+        return partial_of.get(key, "") if partial_of else ""
+    name, phone_raw, note = pick("display_name"), pick("phone"), pick("note")
+    if name is None:
+        name = ""
+    if phone_raw is None:
+        phone_raw = ""
+    if note is None:
+        note = ""
+    if not all(isinstance(v, str) for v in (name, phone_raw, note)):
+        return None, "格式不正確"
+    name, note = name.strip(), _clean_note(note)
+    phone = normalize_phone(phone_raw) if phone_raw.strip() else ""
+    if phone_raw.strip() and not phone:
+        return None, "電話格式不正確，請輸入 8～10 碼數字（可含空白、連字號、括號或 +886）"
+    if not (name or phone):
+        return None, "LINE 顯示名稱和電話至少要填一個"
+    if len(name) > CUSTOMER_NAME_MAX:
+        return None, f"LINE 顯示名稱最多 {CUSTOMER_NAME_MAX} 個字"
+    if len(note) > CUSTOMER_NOTE_MAX:
+        return None, f"備註最多 {CUSTOMER_NOTE_MAX} 個字"
+    return {"display_name": name, "phone": phone, "note": note}, ""
+
+def add_manual_customer(fields: dict) -> dict:
+    now = time.time()
+    cid = uuid.uuid4().hex
+    with _customer_notes_lock:
+        new = _copy_notes(_customer_notes)
+        new["manual"][cid] = {**fields, "user_id": None, "created_at": now, "updated_at": now, "bound_at": 0.0}
+        saved, error = _commit_customer_notes(new)
+    if not error:
+        print(f"[customer-notes] manual added total={len(new['manual'])} saved={saved}")
+    return {"ok": not error, "saved": saved, "error": error,
+            "customer": _manual_customer_out(cid, new["manual"][cid]) if not error else None}
+
+def update_manual_customer(cid: str, body: dict) -> dict:
+    with _customer_notes_lock:
+        cur = _customer_notes["manual"].get(cid)
+        if cur is None:
+            return {"ok": False, "status": 404, "error": "找不到這位客人"}
+        fields, error = _validate_manual(body, cur)
+        if error:
+            return {"ok": False, "status": 400, "error": error}
+        new = _copy_notes(_customer_notes)
+        new["manual"][cid] = {**cur, **fields, "updated_at": time.time()}
+        saved, error = _commit_customer_notes(new)
+    if error:
+        return {"ok": False, "status": 500, "error": error}
+    print(f"[customer-notes] manual updated saved={saved}")
+    return {"ok": True, "saved": saved, "customer": _manual_customer_out(cid, new["manual"][cid])}
+
+def delete_manual_customer(cid: str) -> dict:
+    """只能刪除手動建立、還沒綁定的客人；已綁定的只能改備註。"""
+    with _customer_notes_lock:
+        cur = _customer_notes["manual"].get(cid)
+        if cur is None:
+            return {"ok": False, "status": 404, "error": "找不到這位客人"}
+        if cur["user_id"]:
+            return {"ok": False, "status": 409, "error": "這位客人已綁定 LINE 帳號，不能刪除，只能修改或清空備註"}
+        new = _copy_notes(_customer_notes)
+        new["manual"].pop(cid)
+        saved, error = _commit_customer_notes(new)
+    if error:
+        return {"ok": False, "status": 500, "error": error}
+    print(f"[customer-notes] manual deleted total={len(new['manual'])} saved={saved}")
+    return {"ok": True, "saved": saved}
+
+def bind_customer_by_phone(user_id: str, text: str) -> str | None:
+    """客人訊息裡的電話比對手動建立的客人：正好一位、尚未綁定 → 綁定這個 user_id，回傳客人 id。
+    同一個電話對到多位（包含已綁定到別人的）就不綁定。群組不會呼叫這裡。"""
+    if not LINE_USER_ID_RE.match(user_id or ""):
+        return None
+    with _customer_notes_lock:
+        if not _customer_notes["manual"]:
+            return None
+    phones = extract_phones(text)
+    if not phones:
+        return None
+    with _customer_notes_lock:
+        for phone in phones:
+            matches = [(cid, c) for cid, c in _customer_notes["manual"].items() if c["phone"] == phone]
+            if len(matches) > 1:
+                print(f"[customer-notes] 電話對到多位客人 matches={len(matches)}，不綁定")
+                continue
+            if not matches or matches[0][1]["user_id"]:
+                continue   # 沒有對到，或已經綁定（這位或別的 LINE 帳號）
+            cid, c = matches[0]
+            new = _copy_notes(_customer_notes)
+            now = time.time()
+            new["manual"][cid] = {**c, "user_id": user_id, "bound_at": now, "updated_at": now}
+            saved, error = _commit_customer_notes(new)
+            if error:
+                return None
+            print(f"[customer-notes] 依電話綁定客人 saved={saved}")
+            return cid
+    return None
+
+def _name_candidates(user_id: str, name: str, notes: dict) -> list[dict]:
+    """名稱相同、尚未綁定的手動客人（已綁定到別的 LINE 帳號的不算這位客人的資料）。"""
+    key = normalize_customer_name(name)
+    if not key:
+        return []
+    return [c for c in notes["manual"].values()
+            if not c["user_id"] and c["display_name"] and normalize_customer_name(c["display_name"]) == key]
+
+def _display_name_for_match(user_id: str) -> str:
+    """已知名稱優先；不知道時才查 LINE（有快取，近期查不到就不再查）。"""
+    name = _known_display_name(user_id)
+    if name or _name_fail_until.get(user_id, 0.0) > time.time():
+        return name
+    return fetch_display_name(user_id)
+
+def customer_note_context(user_id: str) -> dict:
+    """回覆用：{confirmed: [備註], suspected: 備註 | None, ambiguous: bool}。"""
+    notes = customer_notes_snapshot()
+    confirmed = []
+    own = notes["user_notes"].get(user_id)
+    if own and own["note"]:
+        confirmed.append(own["note"])
+    confirmed += [c["note"] for _, c in _sorted_manual(notes) if c["user_id"] == user_id and c["note"]]
+    suspected, ambiguous = None, False
+    if any(not c["user_id"] and c["display_name"] for c in notes["manual"].values()):
+        cands = _name_candidates(user_id, _display_name_for_match(user_id), notes)
+        if len(cands) == 1:
+            suspected = cands[0]["note"] or None
+        elif len(cands) > 1:
+            ambiguous = True
+    return {"confirmed": confirmed, "suspected": suspected, "ambiguous": ambiguous}
+
+def _safe_customer_note_prompt(user_id: str) -> str:
+    """備註讀取失敗不影響回覆。"""
+    try:
+        return customer_note_prompt(user_id)
+    except Exception as e:
+        print(f"[customer-notes] 警告：讀取備註失敗 ({type(e).__name__})")
+        return ""
+
+def _safe_bind_by_phone(user_id: str, text: str):
+    try:
+        bind_customer_by_phone(user_id, text)
+    except Exception as e:
+        print(f"[customer-notes] 警告：電話比對失敗 ({type(e).__name__})")
+
+def customer_note_prompt(user_id: str) -> str:
+    """放進 system 變動部分的備註段落；沒有資料時回傳空字串。"""
+    ctx = customer_note_context(user_id)
+    parts = []
+    if ctx["confirmed"]:
+        parts.append(f"{CUSTOMER_NOTE_HEADER}{CUSTOMER_NOTE_RULES}\n備註內容：\n" + "\n".join(ctx["confirmed"]))
+    if ctx["suspected"]:
+        parts.append(f"{SUSPECTED_NOTE_HEADER}{SUSPECTED_NOTE_RULES}\n疑似備註內容：\n{ctx['suspected']}")
+    elif ctx["ambiguous"]:
+        parts.append(AMBIGUOUS_NOTE_TEXT)
+    return "\n\n".join(parts)
 
 # ── Rate limit ────────────────────────────────────────────────────
 def is_rate_limited(user_id: str) -> bool:
@@ -2602,20 +3012,21 @@ def ask_claude(user_message, system_prompt) -> str:
         raise ValueError(f"empty reply (stop_reason={response.stop_reason})")
     return text
 
-def ask_llm(user_message: str, history: list[dict] | None = None, summary: str = "") -> str:
-    """history 是目前這則之前的歷史（不含目前這則）；summary 是較早對話的摘要。
-    Claude 與 MiniMax 用同一份 system 與 messages。"""
+def ask_llm(user_message: str, history: list[dict] | None = None, summary: str = "", customer_note: str = "") -> str:
+    """history 是目前這則之前的歷史（不含目前這則）；summary 是較早對話的摘要；
+    customer_note 是 customer_note_prompt() 產生的員工備註段落。Claude 與 MiniMax 用同一份 system 與 messages。"""
     base_prompt = get_system_prompt()
     if not base_prompt.strip():
         # 沒有客服資料時不讓模型以一般助理身分回答
         print(f"[llm] 沒有客服設定 source={_config_source}，回覆預設訊息")
         return FALLBACK_REPLY
-    stable, dynamic = build_system_parts(base_prompt, summary, history)
+    stable, dynamic = build_system_parts(base_prompt, summary, history, customer_note)
     system_prompt = "\n\n".join(p for p in (stable, dynamic) if p)
     messages = build_llm_messages(history or [], user_message)
     print(f"[llm] config source={_config_source} restaurant_info_chars={len(base_prompt)} "
           f"context_messages={len(messages)} summary={'yes' if summary.strip() else 'no'} "
           f"staff_note={'yes' if latest_staff_note(history or []) else 'no'} "
+          f"customer_note={'yes' if customer_note.strip() else 'no'} "
           f"photos={len(info_photo_catalog())}")
     if ANTHROPIC_API_KEY:
         try:
@@ -2664,13 +3075,15 @@ async def _reply_buffered(user_id: str, combined: str, reply_token: str):
     # 先讀前文，再存目前這則（前文不會重複包含目前訊息）
     history = await asyncio.to_thread(load_history, user_id)
     summary = await asyncio.to_thread(get_summary, user_id)
+    customer_note = await asyncio.to_thread(_safe_customer_note_prompt, user_id)
     await asyncio.to_thread(append_history, user_id, "user", combined)
     await asyncio.to_thread(maybe_retry_remote_config)
 
     # 文字一律由 AI 回覆（關鍵字回覆已移除，不比對客人訊息）
     source = "llm"
     try:
-        reply_text_content = await asyncio.to_thread(ask_llm, combined, history, summary=summary)
+        reply_text_content = await asyncio.to_thread(ask_llm, combined, history, summary=summary,
+                                                     customer_note=customer_note)
     except Exception as e:
         print(f"[error] {e}")
         error_reply = "抱歉，系統暫時無法回應，請稍後再試，或直接來電 05-2398979。"
@@ -2742,6 +3155,7 @@ async def webhook(request: Request):
 
         _recent_users[user_id] = {"last_msg": user_msg[:60], "timestamp": time.time()}
         await asyncio.to_thread(record_user_activity, user_id, user_msg)
+        await asyncio.to_thread(_safe_bind_by_phone, user_id, user_msg)   # 客人報電話：綁定手動建立的客人
 
         rich_menu = is_rich_menu_skip(user_msg)
 
@@ -3024,6 +3438,70 @@ async def api_restore_memory(user_id: str, request: Request):
         return JSONResponse({"ok": False, "error": result["error"]}, status_code=result.get("status", 500))
     return await asyncio.to_thread(_memory_user_response, user_id, result)
 
+# ── 客人備註 API ─────────────────────────────────────────────────
+def _customer_notes_response(extra: dict | None = None) -> dict:
+    notes = customer_notes_snapshot()
+    return {"ok": True, **(extra or {}), "persistent": bool(_customer_notes_path),
+            "warning": customer_notes_storage_warning(),
+            "user_notes": [{"user_id": uid, **info} for uid, info in notes["user_notes"].items()],
+            "manual_customers": [_manual_customer_out(cid, c) for cid, c in _sorted_manual(notes)]}
+
+def _customer_note_result(result: dict) -> JSONResponse | dict:
+    if not result["ok"]:
+        return JSONResponse({"ok": False, "error": result["error"]}, status_code=result.get("status", 500))
+    return _customer_notes_response({k: v for k, v in result.items() if k not in ("ok", "error", "status")})
+
+@app.get("/admin/customers")
+def api_list_customers(request: Request):
+    require_auth(request)
+    return _customer_notes_response()
+
+@app.post("/admin/customers/line/{user_id}/note")
+async def api_set_user_note(user_id: str, request: Request):
+    """寫入或清空（note 為空字串）一位 LINE 客人的備註。"""
+    require_auth(request)
+    if not LINE_USER_ID_RE.match(user_id):
+        return _bad_request("LINE User ID 格式不正確")
+    body = await _json_body(request)
+    note = body.get("note") if isinstance(body, dict) else None
+    if note is None and isinstance(body, dict) and "note" in body:
+        note = ""
+    if not isinstance(note, str):
+        return _bad_request("格式不正確")
+    if len(_clean_note(note)) > CUSTOMER_NOTE_MAX:
+        return _bad_request(f"備註最多 {CUSTOMER_NOTE_MAX} 個字")
+    return _customer_note_result(await asyncio.to_thread(set_user_note, user_id, note))
+
+@app.post("/admin/customers")
+async def api_add_customer(request: Request):
+    """手動新增還沒跟象象聊過的客人：LINE 顯示名稱、電話（至少一個）與備註。"""
+    require_auth(request)
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        return _bad_request("格式不正確")
+    fields, error = _validate_manual(body)
+    if error:
+        return _bad_request(error)
+    return _customer_note_result(await asyncio.to_thread(add_manual_customer, fields))
+
+@app.post("/admin/customers/{customer_id}")
+async def api_update_customer(customer_id: str, request: Request):
+    require_auth(request)
+    if not CUSTOMER_ID_RE.match(customer_id):
+        return _bad_request("客人編號格式不正確")
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        return _bad_request("格式不正確")
+    return _customer_note_result(await asyncio.to_thread(update_manual_customer, customer_id, body))
+
+@app.delete("/admin/customers/{customer_id}")
+def api_delete_customer(customer_id: str, request: Request):
+    """只能刪除手動建立、還沒綁定的客人。"""
+    require_auth(request)
+    if not CUSTOMER_ID_RE.match(customer_id):
+        return _bad_request("客人編號格式不正確")
+    return _customer_note_result(delete_manual_customer(customer_id))
+
 # ── 圖文選單略過文字 API ─────────────────────────────────────────
 def _rich_menu_skip_response(result: dict | None = None) -> dict:
     out = {"ok": True, "persistent": bool(_config_path), "warning": rich_menu_skip_storage_warning(),
@@ -3204,6 +3682,10 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
 .user-id { font-size: 11px; color: #666; font-family: 'Courier New', monospace; word-break: break-all; }
 .user-msg { font-size: 12px; color: #777; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 .user-meta { font-size: 12px; color: #888; margin-bottom: 2px; }
+.customer-note { font-size: 13px; color: #ddd; background: #252525; border-left: 3px solid #4ade80; border-radius: 6px; padding: 8px 10px; margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
+.customer-note.empty-note { color: #666; border-left-color: #333; }
+.bound-customer { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #333; }
+.tag-bound { color: #4ade80; border-color: #2f6b45; }
 @media (max-width: 600px) {
   .login-box { width: calc(100% - 32px); }
   header { padding: 12px 14px; }
@@ -3302,11 +3784,16 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
   <div id="tab-memory" class="container hidden">
     <div class="section-header">
       <span class="section-title">對話記憶</span>
-      <button class="btn-outline btn-sm" onclick="loadMemory()">重新整理</button>
+      <div class="row" style="gap:8px">
+        <button class="btn-outline btn-sm" onclick="loadMemory()">重新整理</button>
+        <button class="btn-green btn-sm" id="addCustomerBtn" onclick="openCustomerDialog('add')">+ 新增客人</button>
+      </div>
     </div>
     <p style="font-size:12px;color:#666;margin-bottom:12px">象象會記得每位客人之前聊過的內容與重點摘要。按「清空記憶」後，下次回覆就像第一次聊天一樣；舊對話會移到封存，不會真的刪掉，可以按「復原上一次清空」找回。清空不會改變接管狀態，也不會改變「不由 AI 回覆」名單。</p>
+    <p style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.6">「客人備註」給象象參考（例如「3/21 喜宴已訂，訂金 2000 已收」），象象不會把備註原文念給客人；清空記憶不會清掉備註。還沒跟象象聊過的客人可以按「+ 新增客人」先建立：客人之後報的電話對得上，就會自動綁定這位客人；只有 LINE 名稱相同時，象象會先請客人確認訂位姓名或電話。</p>
     <div id="memoryStorageWarn" class="warn-box hidden"></div>
-    <input type="text" id="memoryFilter" placeholder="搜尋名稱、摘要或 User ID" oninput="renderMemory()" />
+    <div id="notesStorageWarn" class="warn-box hidden"></div>
+    <input type="text" id="memoryFilter" placeholder="搜尋名稱、電話、備註、摘要或 User ID" oninput="renderMemory()" />
     <div id="memoryList"></div>
   </div>
 
@@ -3368,6 +3855,28 @@ label { display: block; font-size: 12px; color: #888; margin-bottom: 4px; }
     <div class="row" style="margin-top:16px">
       <button class="btn-red" id="memoryConfirm" style="flex:1" onclick="confirmMemoryDialog()">確認清空</button>
       <button class="btn-outline" id="memoryCancel" onclick="closeMemoryDialog()">取消</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="customerOverlay" onclick="if (event.target === this) closeCustomerDialog()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="customerTitle">
+    <h2 id="customerTitle">編輯客人備註</h2>
+    <div id="customerWho" class="user-name"></div>
+    <div id="customerWhoId" class="user-id" style="margin-bottom:12px"></div>
+    <div id="customerFields">
+      <label for="customerName">LINE 顯示名稱（選填）</label>
+      <input type="text" id="customerName" autocomplete="off" maxlength="50" placeholder="客人在 LINE 上的名稱" />
+      <label for="customerPhone">電話（選填，名稱和電話至少填一個）</label>
+      <input type="tel" id="customerPhone" autocomplete="off" maxlength="30" placeholder="例如 0912-345-678" />
+    </div>
+    <label for="customerNote">客人備註</label>
+    <textarea id="customerNote" rows="5" maxlength="1000" placeholder="例如：3/21 喜宴已訂，訂金 2000 已收"></textarea>
+    <p style="font-size:12px;color:#666;margin-top:6px">只有後台看得到；象象會參考，但不會把備註原文念給客人。清空後按「儲存」就會刪掉備註。</p>
+    <div class="row" style="margin-top:16px;flex-wrap:wrap">
+      <button class="btn-green" id="customerSave" style="flex:1" onclick="saveCustomerDialog()">儲存</button>
+      <button class="btn-outline" id="customerClear" onclick="document.getElementById('customerNote').value = ''">清空備註</button>
+      <button class="btn-outline" id="customerCancel" onclick="closeCustomerDialog()">取消</button>
     </div>
   </div>
 </div>
@@ -3594,6 +4103,7 @@ function removeMuted(userId, name) {
 // ── 對話記憶 ──────────────────────────────────────────────────
 // 名稱、摘要一律用 h()（textContent）顯示；確認視窗寫明是哪一位客人
 let memoryUsers = [];
+let manualCustomers = [];   // 手動新增、還沒綁定的客人
 let memoryTimer = null;
 
 function loadMemory(attempt = 0) {
@@ -3602,7 +4112,11 @@ function loadMemory(attempt = 0) {
     const warn = document.getElementById('memoryStorageWarn');
     warn.textContent = data.warning || '';
     warn.classList.toggle('hidden', !data.warning);
+    const notesWarn = document.getElementById('notesStorageWarn');
+    notesWarn.textContent = data.notes_warning || '';
+    notesWarn.classList.toggle('hidden', !data.notes_warning);
     memoryUsers = data.users || [];
+    manualCustomers = data.manual_customers || [];
     memoryUsers.unmapped = data.unmapped_history || 0;
     memoryUsers.pending = !!data.names_pending && attempt < 5;
     renderMemory();
@@ -3611,13 +4125,60 @@ function loadMemory(attempt = 0) {
   }).catch(e => showToast(e.message, true));
 }
 
+// 搜尋：名稱、備註、摘要、User ID 不分大小寫；輸入含數字時也比對電話（忽略空白、連字號、括號，+886 視為 0）
+function phoneDigits(s) {
+  let d = String(s || '').normalize('NFKC').replace(/\D/g, '');
+  if (d.startsWith('886') && d.length >= 11) d = '0' + d.slice(3).replace(/^0/, '');
+  return d;
+}
+
+function customerMatches(q, texts, phones) {
+  if (!q) return true;
+  if (texts.some(v => String(v || '').normalize('NFKC').toLowerCase().includes(q))) return true;
+  const d = phoneDigits(q);
+  return d.length >= 3 && phones.some(p => p && phoneDigits(p).includes(d));
+}
+
+function fmtPhone(p) {
+  return /^09\d{8}$/.test(p || '') ? p.slice(0, 4) + '-' + p.slice(4, 7) + '-' + p.slice(7) : (p || '');
+}
+
+function customerLabel(c) {
+  return [c.display_name, fmtPhone(c.phone)].filter(Boolean).join('・') || '（未填名稱）';
+}
+
+// 備註一律用 textContent 顯示（保留換行）
+function noteBlock(note) {
+  return note
+    ? h('div', { className: 'customer-note' }, note)
+    : h('div', { className: 'customer-note empty-note' }, '尚無客人備註');
+}
+
+function renderManualCustomer(el, c) {
+  el.append(h('div', { className: 'card', 'data-customer': c.id }, h('div', { className: 'card-header' },
+    h('div', { style: 'flex:1;min-width:0' },
+      h('div', { className: 'user-name' }, customerLabel(c)),
+      h('div', { style: 'margin-top:6px;display:flex;gap:6px;flex-wrap:wrap' },
+        h('span', { className: 'tag' }, '手動新增・尚未綁定 LINE')),
+      noteBlock(c.note)),
+    h('div', { className: 'row', style: 'align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end' },
+      h('button', { className: 'btn-outline btn-sm', 'data-action': 'edit-note',
+                    onclick: () => openCustomerDialog('manual', c) }, '編輯備註'),
+      h('button', { className: 'btn-red btn-sm', 'data-action': 'delete-customer',
+                    onclick: () => deleteCustomer(c) }, '刪除')))));
+}
+
 function renderMemory() {
   const el = document.getElementById('memoryList');
-  const q = document.getElementById('memoryFilter').value.trim().toLowerCase();
-  const list = memoryUsers.filter(u => !q ||
-    [u.display_name, u.summary_snippet, u.user_id].some(v => String(v || '').toLowerCase().includes(q)));
+  const q = document.getElementById('memoryFilter').value.trim().normalize('NFKC').toLowerCase();
+  const list = memoryUsers.filter(u => customerMatches(q,
+    [u.display_name, u.summary_snippet, u.user_id, u.note,
+     ...(u.bound_customers || []).flatMap(c => [c.display_name, c.note])],
+    (u.bound_customers || []).map(c => c.phone)));
+  const manual = manualCustomers.filter(c => customerMatches(q, [c.display_name, c.note], [c.phone]));
   el.replaceChildren();
-  if (!list.length) el.append(emptyBox(q ? '找不到符合的客人' : '目前沒有客人的對話記憶'));
+  for (const c of manual) renderManualCustomer(el, c);
+  if (!list.length && !manual.length) el.append(emptyBox(q ? '找不到符合的客人' : '目前沒有客人的對話記憶'));
   for (const u of list) {
     const meta = [u.messages + ' 則訊息',
                   u.last_message_at ? '最後訊息：' + fmtTime(u.last_message_at) : '目前沒有對話'];
@@ -3632,8 +4193,18 @@ function renderMemory() {
         h('div', { className: 'user-id' }, u.user_id),
         h('div', { className: 'user-meta', style: 'margin-top:6px' }, meta.join(' · ')),
         u.summary_snippet ? h('div', { className: 'user-msg', style: 'white-space:normal;max-width:none' }, '摘要：' + u.summary_snippet) : null,
-        badges),
+        badges,
+        noteBlock(u.note),
+        ...(u.bound_customers || []).map(c => h('div', { className: 'bound-customer', 'data-customer': c.id },
+          h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' },
+            h('span', { className: 'tag tag-bound' }, '已綁定'),
+            h('span', { className: 'user-meta' }, '手動新增的客人：' + customerLabel(c))),
+          noteBlock(c.note),
+          h('button', { className: 'btn-outline btn-sm', 'data-action': 'edit-note', style: 'margin-top:6px',
+                        onclick: () => openCustomerDialog('manual', c) }, '編輯這筆備註')))),
       h('div', { className: 'row', style: 'align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end' },
+        h('button', { className: 'btn-outline btn-sm', 'data-action': 'edit-note',
+                      onclick: () => openCustomerDialog('line', u) }, '編輯備註'),
         ...memoryButtons({ user_id: u.user_id, display_name: u.display_name, memory_messages: u.messages,
                            memory_summary: u.has_summary, memory_archives: u.archives }, loadMemory)))));
   }
@@ -3704,6 +4275,76 @@ function confirmMemoryDialog() {
     btn.disabled = false;
     showToast(e.message, true);
   });
+}
+
+// ── 客人備註 ──────────────────────────────────────────────────
+// 名稱、電話、備註只放進 input / textarea 的 value 與 JSON body，畫面上一律 textContent
+let customerDialog = null;
+let customerBusy = false;
+
+function openCustomerDialog(mode, c) {
+  customerDialog = { mode, id: c && c.id, userId: c && c.user_id };
+  customerBusy = false;
+  const manual = mode !== 'line';
+  document.getElementById('customerTitle').textContent = mode === 'add' ? '新增客人' : '編輯客人備註';
+  document.getElementById('customerWho').textContent =
+    mode === 'line' ? (c.display_name || '（未取得名稱）') : (mode === 'add' ? '' : customerLabel(c));
+  document.getElementById('customerWhoId').textContent =
+    mode === 'line' ? c.user_id : (c && c.bound ? '已綁定 LINE 帳號' : (mode === 'add' ? '' : '尚未綁定 LINE 帳號'));
+  document.getElementById('customerFields').classList.toggle('hidden', !manual);
+  document.getElementById('customerName').value = (manual && c && c.display_name) || '';
+  document.getElementById('customerPhone').value = (manual && c && c.phone) || '';
+  document.getElementById('customerNote').value = (c && c.note) || '';
+  const btn = document.getElementById('customerSave');
+  btn.textContent = mode === 'add' ? '新增' : '儲存';
+  btn.disabled = false;
+  document.getElementById('customerOverlay').classList.add('open');
+}
+
+function closeCustomerDialog() {
+  if (customerBusy) return;
+  customerDialog = null;
+  document.getElementById('customerOverlay').classList.remove('open');
+}
+
+function saveCustomerDialog() {
+  if (customerBusy || !customerDialog) return;   // 防止重複送出
+  const d = customerDialog;
+  const note = document.getElementById('customerNote').value;
+  let path, body;
+  if (d.mode === 'line') {
+    path = '/customers/line/' + encodeURIComponent(d.userId) + '/note';
+    body = { note };
+  } else {
+    body = { display_name: document.getElementById('customerName').value,
+             phone: document.getElementById('customerPhone').value, note };
+    if (!body.display_name.trim() && !body.phone.trim()) { showToast('LINE 顯示名稱和電話至少要填一個', true); return; }
+    path = d.mode === 'add' ? '/customers' : '/customers/' + encodeURIComponent(d.id);
+  }
+  customerBusy = true;
+  const btn = document.getElementById('customerSave');
+  btn.disabled = true;
+  return adminFetch(path, 'POST', body).then(r => {
+    customerBusy = false;
+    closeCustomerDialog();
+    let msg = d.mode === 'add' ? '已新增客人' : (note.trim() ? '已儲存備註' : '已儲存（備註已清空）');
+    if (r.warning) msg += '（' + r.warning + '）';
+    showToast(msg, !!r.warning);
+    loadMemory();
+  }).catch(e => {
+    customerBusy = false;
+    btn.disabled = false;
+    showToast(e.message, true);
+  });
+}
+
+function deleteCustomer(c) {
+  if (c.bound) { showToast('已綁定 LINE 帳號的客人不能刪除，只能修改或清空備註', true); return; }
+  if (!confirm('確定刪除手動新增的客人「' + customerLabel(c) + '」？這位客人的備註也會一起刪除，無法復原。')) return;
+  return adminFetch('/customers/' + encodeURIComponent(c.id), 'DELETE').then(r => {
+    showToast(r.warning ? '已刪除（' + r.warning + '）' : '已刪除', !!r.warning);
+    loadMemory();
+  }).catch(e => showToast(e.message, true));
 }
 
 // ── 圖文選單略過文字 ──────────────────────────────────────────

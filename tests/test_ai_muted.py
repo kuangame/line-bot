@@ -416,7 +416,7 @@ class AiMutedWebhookTests(AiMutedBase):
         self.quiet(main.remove_ai_muted, UID)
         main.ADMIN_USER_IDS = ["Uadmin-test"]
 
-        def slow_llm(msg, history=None, summary=""):
+        def slow_llm(msg, history=None, summary="", **kw):
             self.llm_calls.append(msg)
             main._line_request = profile_fail
             main.add_ai_muted(UID, "")   # AI 想回覆的期間被加入名單
@@ -434,7 +434,7 @@ class AiMutedWebhookTests(AiMutedBase):
     def test_added_during_error_path(self):
         self.quiet(main.remove_ai_muted, UID)
 
-        def failing_llm(msg, history=None, summary=""):
+        def failing_llm(msg, history=None, summary="", **kw):
             main._ai_muted[UID] = {"display_name": "", "note": "", "added_at": 1.0}
             raise RuntimeError("boom")
 

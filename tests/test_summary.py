@@ -351,7 +351,7 @@ class SummaryTests(th.HistoryTests):
         self.seed_n(30)
         main.save_summary_state(UID, {"summary": "舊的", "summarized_count": 0, "last_id": None, "updated_at": None})
         calls = []
-        main.ask_llm = lambda msg, history=None, summary="": calls.append(summary) or "好的"
+        main.ask_llm = lambda msg, history=None, summary="", **kw: calls.append(summary) or "好的"
         with mock.patch.object(main, "summarize_with_llm", return_value="新的"):
             self.round("x")
             self.wait()

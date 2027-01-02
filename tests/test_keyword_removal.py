@@ -117,7 +117,7 @@ class _Base(base.LLMTestBase):
         """跑一次完整的緩衝回覆流程，回傳 (送出的 LINE 訊息, 模型收到的訊息)。"""
         main.BUFFER_SECONDS = 0
         calls = []
-        main.ask_llm = lambda msg, history=None, summary="": calls.append(msg) or llm_reply
+        main.ask_llm = lambda msg, history=None, summary="", **kw: calls.append(msg) or llm_reply
         main._pending_messages[UID] = [text]
         main._pending_tokens[UID] = "tok"
         with contextlib.redirect_stdout(io.StringIO()):

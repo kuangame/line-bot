@@ -179,7 +179,7 @@ class MemoryClearTests(_Base):
         self.set_summary()
         self.clear()
         calls = []
-        main.ask_llm = lambda msg, history=None, summary="": calls.append((msg, list(history or []), summary)) or "好"
+        main.ask_llm = lambda msg, history=None, summary="", **kw: calls.append((msg, list(history or []), summary)) or "好"
         self.round("你好")
         self.assertEqual(calls, [("你好", [], "")])
         # 真正組 system prompt：沒有摘要、沒有真人處理重點

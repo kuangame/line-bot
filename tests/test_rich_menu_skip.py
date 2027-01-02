@@ -150,7 +150,7 @@ class WebhookTests(RichMenuBase):
 
     def test_no_ai_keyword_image_or_handoff(self):
         main.ADMIN_USER_IDS = ["Uadmin-test"]
-        main.ask_llm = lambda msg, history=None, summary="": self.llm_calls.append(msg) or am.HANDOFF
+        main.ask_llm = lambda msg, history=None, summary="", **kw: self.llm_calls.append(msg) or am.HANDOFF
         self.set_skip("菜單", "我要找真人")
         self.send_as(UID, "菜單")             # 舊關鍵字規則含圖片，也不送
         self.send_as(UID, "我要找真人")

@@ -96,7 +96,7 @@ class GroupSkipTests(GroupSkipBase):
 
     def test_group_handoff_reply_never_generated(self):
         main.ADMIN_USER_IDS = [UID2]
-        main.ask_llm = lambda msg, history=None, summary="": self.llm_calls.append(msg) or am.HANDOFF
+        main.ask_llm = lambda msg, history=None, summary="", **kw: self.llm_calls.append(msg) or am.HANDOFF
         self.post_events([text_event("我要找真人", group_src())])
         self.flush()   # 沒有緩衝內容：什麼都不會發生
         self.assert_untouched()

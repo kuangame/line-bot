@@ -36,7 +36,7 @@ class HumanTakeoverTests(base.LLMTestBase):
         self.llm_calls = []
         main.reply_text = lambda token, text: self.replies.append((token, text))
         main.reply_messages = lambda token, msgs: self.replies.append((token, msgs))
-        main.ask_llm = lambda msg, history=None, summary="": self.llm_calls.append(msg) or "AI 回覆"
+        main.ask_llm = lambda msg, history=None, summary="", **kw: self.llm_calls.append(msg) or "AI 回覆"
         self._clear_state()
         main._user_profiles[UID] = "測試顧客"   # 避免 fetch_display_name 打 LINE API
 

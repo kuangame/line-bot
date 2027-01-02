@@ -17,7 +17,7 @@ except ImportError:
 
 main = base.main
 CHANGELOG_FILE = base.REPO / "CHANGELOG.json"
-EXPECTED_VERSIONS = ["1.13.1", "1.13.0", "1.12.1", "1.12.0", "1.11.0", "1.10.1", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
+EXPECTED_VERSIONS = ["1.14.0", "1.13.1", "1.13.0", "1.12.1", "1.12.0", "1.11.0", "1.10.1", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.1", "1.1.0", "1.0.0"]
 
 
 def _ver(v: str) -> tuple:
@@ -44,6 +44,7 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual([e["version"] for e in self.entries], EXPECTED_VERSIONS)
         dates = {e["version"]: e["date"] for e in self.entries}
         self.assertEqual(dates["1.0.0"], "2026-06-05")
+        self.assertEqual(dates["1.14.0"], "2027-01-02")
         self.assertEqual(dates["1.13.1"], "2027-01-01")
         self.assertEqual(dates["1.13.0"], "2027-01-01")
         self.assertEqual(dates["1.12.1"], "2027-01-01")
@@ -51,7 +52,7 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual(dates["1.11.0"], "2027-01-01")
         self.assertEqual(dates["1.10.1"], "2027-01-01")
         self.assertEqual(dates["1.10.0"], "2027-01-01")
-        for v in EXPECTED_VERSIONS[7:-1]:
+        for v in EXPECTED_VERSIONS[8:-1]:
             self.assertEqual(dates[v], "2026-12-31", v)
 
     def test_newest_first(self):
@@ -62,9 +63,16 @@ class ChangelogFileTests(unittest.TestCase):
         self.assertEqual(dates, sorted(dates, reverse=True))
 
     def test_latest_version(self):
-        self.assertEqual(self.entries[0]["version"], "1.13.1")
-        self.assertEqual(main.APP_VERSION, "1.13.1")
+        self.assertEqual(self.entries[0]["version"], "1.14.0")
+        self.assertEqual(main.APP_VERSION, "1.14.0")
         self.assertEqual(main.CHANGELOG, self.entries)
+        v1140 = "".join(self.entries[0]["items"])
+        for phrase in ("客人備註", "對話記憶", "編輯備註", "3/21 喜宴已訂，訂金 2000 已收", "修改或清空", "新客人",
+                       "不會把備註原文念給客人", "其他客人", "更優先", "+ 新增客人", "至少一個", "刪除前會先跳出確認",
+                       "已綁定", "+886", "確認訂位姓名或電話", "好幾位客人", "搜尋", "手機", "群組"):
+            self.assertIn(phrase, v1140)
+        self.assertNotRegex(v1140, r"user_id|JSON|NFKC|system|prompt|volume")   # 白話說明，不放程式用語
+        self.entries = self.entries[1:]
         v1131 = "".join(self.entries[0]["items"])
         for phrase in ("圖文選單", "預約團體用餐", "請問公休日", "最新問的那一句", "已經存下來的對話", "摘要", "不回話"):
             self.assertIn(phrase, v1131)
@@ -139,7 +147,7 @@ class VersionEndpointTests(unittest.TestCase):
     def test_root(self):
         r = self.client().get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.13.1"})
+        self.assertEqual(r.json(), {"status": "LINE Bot is running", "version": "1.14.0"})
 
     def test_admin_page_shows_changelog(self):
         r = self.client().get("/admin")
@@ -147,8 +155,8 @@ class VersionEndpointTests(unittest.TestCase):
         page = r.text
         self.assertNotIn("__APP_VERSION__", page)
         self.assertNotIn("__CHANGELOG_HTML__", page)
-        self.assertIn('<span class="app-version">v1.13.1</span>', page)      # 頁首
-        self.assertIn("新象園 LINE Bot v1.13.1</footer>", page)              # 頁尾
+        self.assertIn('<span class="app-version">v1.14.0</span>', page)      # 頁首
+        self.assertIn("新象園 LINE Bot v1.14.0</footer>", page)              # 頁尾
         tab = page.split('id="tab-versions"')[1].split("</footer>")[0]
         # 更新紀錄在最上方，設定備份歷史是下面獨立的區塊
         self.assertLess(tab.index("應用程式更新紀錄"), tab.index("設定備份歷史"))
